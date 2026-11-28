@@ -1,4 +1,5 @@
 import { toStr } from "../engine/expression";
+import { splitTopLevelCommas } from "./linkSplit";
 import { parseLinks } from "./relations";
 
 /**
@@ -109,8 +110,9 @@ export function dependencyLink(name: string): string {
 function entriesOf(raw: unknown): string[] {
 	if (raw === undefined || raw === null) return [];
 	if (Array.isArray(raw)) return (raw as unknown[]).map((v) => toStr(v)).filter((s) => s.trim() !== "");
-	return toStr(raw)
-		.split(",")
+	// A comma inside a wikilink (`[[Q1, Planning]]`, `[[A|The A, revised]]`) is part of
+	// the link, not a separator — splitting there broke the link and wrote the halves back.
+	return splitTopLevelCommas(toStr(raw))
 		.map((s) => s.trim())
 		.filter(Boolean);
 }

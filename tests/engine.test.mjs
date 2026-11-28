@@ -2906,3 +2906,45 @@ console.log("engine tests passed");
 	assert.equal(model.truncatedLanes, true, "and the cap is reported");
 	assert.ok(ms < 1000, `8000 unique-lane rows build in well under a second (took ${ms}ms; was ~1.9s when quadratic)`);
 }
+
+// --- 1.30.1 review fixes ------------------------------------------------------
+{
+	// Priority sort ranks the conventional words (it used parseFloat, so they all tied).
+	const pr = [mkCard("Low", { priority: "low" }), mkCard("High", { priority: "high" }), mkCard("None"), mkCard("Med", { priority: "medium" }), mkCard("P0", { priority: "p0" })];
+	assert.deepEqual(
+		kanban.buildKanbanColumns(pr, { groupBy: "status", sortBy: "priority-desc" })[0].rows.map((r) => r.name),
+		["High", "P0", "Med", "Low", "None"],
+		"priority sort orders high > medium > low, unranked last"
+	);
+	const num = [mkCard("One", { priority: 1 }), mkCard("Five", { priority: 5 }), mkCard("Three", { priority: 3 })];
+	assert.deepEqual(
+		kanban.buildKanbanColumns(num, { groupBy: "status", sortBy: "priority-desc" })[0].rows.map((r) => r.name),
+		["Five", "Three", "One"],
+		"numeric priorities still sort larger-first"
+	);
+	const numMissing = [mkCard("Missing"), mkCard("One", { priority: 1 }), mkCard("Two", { priority: 2 })];
+	assert.deepEqual(
+		kanban.buildKanbanColumns(numMissing, { groupBy: "status", sortBy: "priority-desc" })[0].rows.map((r) => r.name),
+		["Two", "One", "Missing"],
+		"a card without a priority sorts after numbered ones"
+	);
+
+	// A comma inside a wikilink is part of the link, not a separator.
+	assert.deepEqual(relations.parseLinks("[[Q1, Planning]]"), ["Q1, Planning"], "parseLinks keeps a comma inside a wikilink");
+	assert.deepEqual(
+		relations.parseLinks("[[Alpha|The Alpha, revised]], [[Beta]]"),
+		["Alpha", "Beta"],
+		"parseLinks splits only top-level commas"
+	);
+	assert.deepEqual(relations.parseLinks("a, b"), ["a", "b"], "plain comma lists still split");
+	assert.deepEqual(
+		ganttLinks.addDependency("[[Q1, Planning]]", "New task"),
+		["[[Q1, Planning]]", "[[New task]]"],
+		"adding a dependency keeps an existing comma-bearing link whole"
+	);
+	assert.deepEqual(
+		inlineEdit.coerceFieldInput("related", "[[Q1, Planning]], [[Beta]]", ["[[Q1, Planning]]"]),
+		{ value: ["[[Q1, Planning]]", "[[Beta]]"], remove: false },
+		"list edit keeps a comma-bearing wikilink as one item"
+	);
+}

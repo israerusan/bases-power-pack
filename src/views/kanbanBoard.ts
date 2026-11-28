@@ -974,6 +974,7 @@ export class KanbanBoard implements HoverParent {
 		const useDate = isBareDate || (prevStr === "" && dateProps.has(field));
 		const input = line.createEl("input", { cls: "bpp-inline-edit", type: useDate ? "date" : "text" });
 		input.value = useDate ? prevStr : formatFieldForEdit(previous);
+		const initialValue = input.value;
 		input.focus();
 		// A date input rejects select(); only a text field has a caret range to select.
 		if (input.type === "text") input.select();
@@ -986,6 +987,12 @@ export class KanbanBoard implements HoverParent {
 			if (settled) return;
 			settled = true;
 			this.host.endInteraction();
+			// Clicking a field and clicking away is not an edit: writing it back anyway
+			// re-serialized the value (and bumped the note's mtime) for nothing.
+			if (input.value === initialValue) {
+				this.host.requestRender();
+				return;
+			}
 			const { value, remove } = coerceFieldInput(field, input.value, previous);
 			await writeRowFields(this.plugin, row, [{ key: field, value, remove }], { label: `Edit "${field}"` });
 			this.host.requestRender();

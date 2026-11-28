@@ -206,7 +206,7 @@ function compareRows(a: Row, b: Row, sortBy: KanbanSort, rankProp: string): numb
 		case "due-asc":
 			return compareDateValue(a.scope.get("due"), b.scope.get("due")) || compareText(a.name, b.name);
 		case "priority-desc":
-			return compareNumberValue(b.scope.get("priority"), a.scope.get("priority")) || compareText(a.name, b.name);
+			return comparePriorityValue(a.scope.get("priority"), b.scope.get("priority")) || compareText(a.name, b.name);
 		case "mtime-desc":
 			return compareNumberValue(b.scope.get("file.mtime"), a.scope.get("file.mtime")) || compareText(a.name, b.name);
 		default:
@@ -263,6 +263,37 @@ function timeOrNull(value: unknown): number | null {
 	if (typeof value !== "string" || !value.trim()) return null;
 	const time = Date.parse(value);
 	return Number.isFinite(time) ? time : null;
+}
+
+/**
+ * Highest-first priority order. Conventional words (high / medium / low and the p0–p4
+ * aliases — the same table the card chips use) rank by level; plain numbers compare
+ * numerically, larger first, as before. A word-ranked value sorts ahead of a numeric one
+ * (the two scales can't be compared), and an unrankable value goes last.
+ */
+function comparePriorityValue(a: unknown, b: unknown): number {
+	const la = priorityLevel(a);
+	const lb = priorityLevel(b);
+	if (la !== null && lb !== null) return lb - la;
+	if (la !== null) return -1;
+	if (lb !== null) return 1;
+	// Larger first, but a card with no numeric priority still goes LAST — swapping the
+	// arguments of the ascending comparator would also have swapped where nulls land.
+	const na = numberOrNull(a);
+	const nb = numberOrNull(b);
+	if (na === null && nb === null) return 0;
+	if (na === null) return 1;
+	if (nb === null) return -1;
+	return nb - na;
+}
+
+/** 3 = high, 2 = medium, 1 = low, null = not a conventional priority word. */
+function priorityLevel(value: unknown): number | null {
+	const cls = priorityClass(value);
+	if (cls === "is-p-high") return 3;
+	if (cls === "is-p-med") return 2;
+	if (cls === "is-p-low") return 1;
+	return null;
 }
 
 function numberOrNull(value: unknown): number | null {

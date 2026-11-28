@@ -429,7 +429,7 @@ export class GanttView extends PowerPackView {
 			new Notice(
 				pred.id === succ.id
 					? "A task can't depend on itself."
-					: `Not linked: "${pred.name}" already depends on "${succ.name}", so this would create a circular dependency.`
+					: `Not linked: "${pred.name}" already depends on "${succ.name}" (directly or through other tasks), so this would create a circular dependency.`
 			);
 			return;
 		}

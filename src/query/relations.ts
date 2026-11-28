@@ -1,5 +1,6 @@
 import { toStr } from "../engine/expression";
 import type { Row } from "../model/row";
+import { splitTopLevelCommas } from "./linkSplit";
 
 /**
  * Pure link-relation helpers (DOM-free, unit-tested) for card dependencies and parent /
@@ -16,7 +17,7 @@ import type { Row } from "../model/row";
  * (keeps the link TARGET, not the alias), a `folder/name` path, and a trailing `.md`.
  */
 export function parseLinks(value: unknown): string[] {
-	const parts = Array.isArray(value) ? (value as unknown[]).map((v) => toStr(v)) : toStr(value).split(",");
+	const parts = Array.isArray(value) ? (value as unknown[]).map((v) => toStr(v)) : splitTopLevelCommas(toStr(value));
 	return parts
 		.map((p) => p.trim().replace(/^\[\[/, "").replace(/\]\]$/, "").trim())
 		.map((p) => (p.includes("|") ? (p.split("|")[0] ?? p) : p)) // link target, not alias

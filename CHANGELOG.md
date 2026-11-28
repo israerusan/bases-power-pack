@@ -3,6 +3,24 @@
 All notable changes to Bases Power Pack are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.30.1] - 2026-11-28
+
+Fixes from an outside-model review (Grok, Copilot).
+
+### Fixed
+- **A comma inside a wikilink no longer breaks it.** A dependency or parent link such as
+  `[[Q1, Planning]]` or `[[Alpha|The Alpha, revised]]` was split at the comma, so the
+  **Blocked** badge, subtasks and Gantt arrows looked up two notes that don't exist, and
+  adding a Gantt dependency wrote the broken halves back into the property. Editing a list
+  field on a card split such links the same way.
+- **The Priority sort now ranks words.** It compared priorities as numbers, so `high`,
+  `medium`, `low` (and `p0`–`p4`) all tied and the column fell back to name order. They now
+  sort high → medium → low, using the same table as the priority chips; numeric priorities
+  still sort larger-first, and cards without a priority go last.
+- Clicking a card field and clicking away without changing it no longer writes the note.
+- The circular-dependency notice no longer claims a direct dependency when the loop runs
+  through other tasks.
+
 ## [1.30.0] - 2026-11-22
 
 ### Added

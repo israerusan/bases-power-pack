@@ -3200,7 +3200,7 @@ function compareRows(a, b, sortBy, rankProp) {
     case "due-asc":
       return compareDateValue(a.scope.get("due"), b.scope.get("due")) || compareText(a.name, b.name);
     case "priority-desc":
-      return compareNumberValue(b.scope.get("priority"), a.scope.get("priority")) || compareText(a.name, b.name);
+      return comparePriorityValue(a.scope.get("priority"), b.scope.get("priority")) || compareText(a.name, b.name);
     case "mtime-desc":
       return compareNumberValue(b.scope.get("file.mtime"), a.scope.get("file.mtime")) || compareText(a.name, b.name);
     default:
@@ -3241,6 +3241,26 @@ function timeOrNull(value) {
   if (typeof value !== "string" || !value.trim()) return null;
   const time = Date.parse(value);
   return Number.isFinite(time) ? time : null;
+}
+function comparePriorityValue(a, b) {
+  const la = priorityLevel(a);
+  const lb = priorityLevel(b);
+  if (la !== null && lb !== null) return lb - la;
+  if (la !== null) return -1;
+  if (lb !== null) return 1;
+  const na = numberOrNull(a);
+  const nb = numberOrNull(b);
+  if (na === null && nb === null) return 0;
+  if (na === null) return 1;
+  if (nb === null) return -1;
+  return nb - na;
+}
+function priorityLevel(value) {
+  const cls = priorityClass(value);
+  if (cls === "is-p-high") return 3;
+  if (cls === "is-p-med") return 2;
+  if (cls === "is-p-low") return 1;
+  return null;
 }
 function numberOrNull(value) {
   if (value === void 0 || value === null || value === "") return null;
@@ -3647,9 +3667,38 @@ function renderRollupBar(container, plugin, rows) {
 // src/views/rowActions.ts
 var import_obsidian4 = require("obsidian");
 
+// src/query/linkSplit.ts
+function splitTopLevelCommas(raw) {
+  const parts = [];
+  let depth = 0;
+  let current = "";
+  for (let i = 0; i < raw.length; i++) {
+    if (raw.startsWith("[[", i)) {
+      depth++;
+      current += "[[";
+      i++;
+      continue;
+    }
+    if (raw.startsWith("]]", i) && depth > 0) {
+      depth--;
+      current += "]]";
+      i++;
+      continue;
+    }
+    if (raw[i] === "," && depth === 0) {
+      parts.push(current);
+      current = "";
+      continue;
+    }
+    current += raw[i];
+  }
+  parts.push(current);
+  return parts;
+}
+
 // src/query/relations.ts
 function parseLinks(value) {
-  const parts = Array.isArray(value) ? value.map((v) => toStr(v)) : toStr(value).split(",");
+  const parts = Array.isArray(value) ? value.map((v) => toStr(v)) : splitTopLevelCommas(toStr(value));
   return parts.map((p) => p.trim().replace(/^\[\[/, "").replace(/\]\]$/, "").trim()).map((p) => {
     var _a;
     return p.includes("|") ? (_a = p.split("|")[0]) != null ? _a : p : p;
@@ -3877,7 +3926,7 @@ function coerceFieldInput(field, raw, previous) {
   if (trimmed.length === 0) return { value: null, remove: true };
   const key = field.trim().toLowerCase();
   if (LIST_FIELDS.has(key) || Array.isArray(previous)) {
-    const parts = trimmed.split(",").map((p) => p.trim()).filter(Boolean);
+    const parts = splitTopLevelCommas(trimmed).map((p) => p.trim()).filter(Boolean);
     const deduped = [...new Set(parts)];
     return { value: deduped, remove: deduped.length === 0 };
   }
@@ -4259,33 +4308,6 @@ function isValidKey(key) {
 }
 function cleanKey(raw) {
   return raw.replace(KEY_DECORATION_RE, "").trim();
-}
-function splitTopLevelCommas(raw) {
-  const parts = [];
-  let depth = 0;
-  let current = "";
-  for (let i = 0; i < raw.length; i++) {
-    if (raw.startsWith("[[", i)) {
-      depth++;
-      current += "[[";
-      i++;
-      continue;
-    }
-    if (raw.startsWith("]]", i) && depth > 0) {
-      depth--;
-      current += "]]";
-      i++;
-      continue;
-    }
-    if (raw[i] === "," && depth === 0) {
-      parts.push(current);
-      current = "";
-      continue;
-    }
-    current += raw[i];
-  }
-  parts.push(current);
-  return parts;
 }
 var WHOLLY_NUMERIC_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)$/;
 function coerceScalar(raw) {
@@ -7436,6 +7458,7 @@ var KanbanBoard = class {
     const useDate = isBareDate || prevStr === "" && dateProps.has(field);
     const input = line.createEl("input", { cls: "bpp-inline-edit", type: useDate ? "date" : "text" });
     input.value = useDate ? prevStr : formatFieldForEdit(previous);
+    const initialValue = input.value;
     input.focus();
     if (input.type === "text") input.select();
     this.host.beginInteraction();
@@ -7444,6 +7467,10 @@ var KanbanBoard = class {
       if (settled) return;
       settled = true;
       this.host.endInteraction();
+      if (input.value === initialValue) {
+        this.host.requestRender();
+        return;
+      }
       const { value, remove } = coerceFieldInput(field, input.value, previous);
       await writeRowFields(this.plugin, row, [{ key: field, value, remove }], { label: `Edit "${field}"` });
       this.host.requestRender();
@@ -11409,7 +11436,7 @@ function dependencyLink(name) {
 function entriesOf(raw) {
   if (raw === void 0 || raw === null) return [];
   if (Array.isArray(raw)) return raw.map((v) => toStr(v)).filter((s) => s.trim() !== "");
-  return toStr(raw).split(",").map((s) => s.trim()).filter(Boolean);
+  return splitTopLevelCommas(toStr(raw)).map((s) => s.trim()).filter(Boolean);
 }
 function targetOf(entry) {
   var _a;
@@ -11756,7 +11783,7 @@ var GanttView = class extends PowerPackView {
     }
     if (wouldCreateCycle(this.allEdges, pred.id, succ.id)) {
       new import_obsidian13.Notice(
-        pred.id === succ.id ? "A task can't depend on itself." : `Not linked: "${pred.name}" already depends on "${succ.name}", so this would create a circular dependency.`
+        pred.id === succ.id ? "A task can't depend on itself." : `Not linked: "${pred.name}" already depends on "${succ.name}" (directly or through other tasks), so this would create a circular dependency.`
       );
       return;
     }

@@ -4,6 +4,7 @@
  * value. Kept DOM-free so it can be unit-tested.
  */
 import { toStr } from "../engine/expression";
+import { splitTopLevelCommas } from "./linkSplit";
 
 /** Fields that should coerce a clean numeric input to a number. */
 const NUMERIC_FIELDS = new Set(["priority", "order", "weight", "estimate", "progress"]);
@@ -35,8 +36,8 @@ export function coerceFieldInput(field: string, raw: string, previous: unknown):
 
 	const key = field.trim().toLowerCase();
 	if (LIST_FIELDS.has(key) || Array.isArray(previous)) {
-		const parts = trimmed
-			.split(",")
+		// Wikilink-aware: `[[Q1, Planning]]` stays one item.
+		const parts = splitTopLevelCommas(trimmed)
 			.map((p) => p.trim())
 			.filter(Boolean);
 		const deduped = [...new Set(parts)];
