@@ -100,12 +100,46 @@ export function planReorder(ordered: RankItem[], movedId: string, targetIndex: n
 		}
 	}
 
-	// Renumber the whole column in the new order, emitting a write only for cards
-	// whose rank actually changes so undo/redo and cache churn stay minimal.
-	const ranks = renormalizedRanks(newOrder.length);
-	const writes: RankWrite[] = [];
+	return rankWritesFor(newOrder, index);
+}
+
+/**
+ * The renumber fallback of {@link planReorder}, ranking only what must be
+ * ranked. Unranked cards already sort after every ranked one, in a stable
+ * order, so the unranked TAIL behind the moved card is left alone: dropping
+ * one card into a 2,000-card unranked Backlog writes a handful of notes, not
+ * all 2,000.
+ *
+ *   - Moved card lands at or after the last ranked card: the cards between
+ *     that card and the moved one (all unranked) and the moved card get ranks
+ *     stepping up from the highest existing rank. Ranked cards are untouched.
+ *   - Otherwise (a gap too tight to split, or a tie): every card up to the
+ *     later of the moved card and the last ranked card is renumbered.
+ *
+ * Exported for tests; `index` is the moved card's position in `newOrder`.
+ */
+export function rankWritesFor(newOrder: readonly RankItem[], index: number): RankWrite[] {
+	let lastRanked = -1;
+	let highest = -Infinity;
 	newOrder.forEach((item, i) => {
-		if (item.rank !== ranks[i]) writes.push({ id: item.id, rank: ranks[i] });
+		if (i === index || item.rank === null) return;
+		lastRanked = i;
+		highest = Math.max(highest, item.rank);
 	});
+	const prefixRanked = newOrder.slice(0, Math.max(0, lastRanked + 1)).every((it, i) => i === index || it.rank !== null);
+	const writes: RankWrite[] = [];
+	if (index > lastRanked && prefixRanked) {
+		const base = lastRanked >= 0 ? highest : -RANK_STEP;
+		for (let i = lastRanked + 1; i <= index; i++) {
+			const rank = base + (i - lastRanked) * RANK_STEP;
+			if (newOrder[i].rank !== rank) writes.push({ id: newOrder[i].id, rank });
+		}
+		return writes;
+	}
+	const end = Math.max(index, lastRanked);
+	const ranks = renormalizedRanks(end + 1);
+	for (let i = 0; i <= end; i++) {
+		if (newOrder[i].rank !== ranks[i]) writes.push({ id: newOrder[i].id, rank: ranks[i] });
+	}
 	return writes;
 }

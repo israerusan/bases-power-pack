@@ -183,10 +183,14 @@ export function coerceInlineValue(raw: string): unknown {
 	return coerceScalar(raw);
 }
 
-/** Blank out inline code spans so their contents never parse as fields.
+/** Blank out inline code spans (with equal-length spaces, so every offset into
+ * the result is an offset into `line`) so their contents never parse as
+ * metadata. This is THE definition of a code span for every line parser: the
+ * inline-field scanner and the task emoji/priority scanners both use it, so
+ * reader, display-text stripper and writer agree on what is code.
  * (Block comments are handled by {@link stripBlockComment}, which needs
  * cross-line state this per-line pass doesn't have.) */
-function stripNoise(line: string): string {
+export function maskCodeSpans(line: string): string {
 	return line.replace(/`[^`\n]*`/g, (m) => " ".repeat(m.length));
 }
 
@@ -218,7 +222,7 @@ export function scanLineFieldSpans(line: string): LineFieldSpan[] {
 	// A table row is never a field line (`| name :: role |` is prose in a cell).
 	if (/^\s*\|/.test(line)) return out;
 
-	let rest = stripNoise(line);
+	let rest = maskCodeSpans(line);
 
 	const wrappers: ReadonlyArray<[LineFieldSpan["wrapper"], RegExp]> = [
 		["square", BRACKET_SQUARE_RE],
@@ -265,11 +269,23 @@ export function parseLineFields(line: string): Array<{ key: string; value: unkno
 	return scanLineFieldSpans(line).map((s) => ({ key: s.key, value: s.value }));
 }
 
+/** Options for the body scanners. */
+export interface InlineScanOptions {
+	/** Leave out fields on task (checkbox) lines: they belong to that task, not
+	 * to the note. The write-side shadow check uses this — a note whose tasks
+	 * carry `[status:: …]` has no NOTE-level `status` for a frontmatter write to
+	 * hide. The read side keeps them (Dataview does too). */
+	skipTaskLines?: boolean;
+}
+
+/** A checkbox line, exactly as the task parser (query/tasks.ts) recognises one. */
+const TASK_LINE_RE = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[.\](?=[ \t]|$)/;
+
 /**
  * Scan a whole note body for inline fields, skipping YAML frontmatter and
  * fenced code blocks. Returns every occurrence in document order.
  */
-export function scanInlineFields(body: string): InlineField[] {
+export function scanInlineFields(body: string, opts: InlineScanOptions = {}): InlineField[] {
 	const lines = body.split(/\r?\n/);
 	const out: InlineField[] = [];
 	let i = 0;
@@ -289,6 +305,7 @@ export function scanInlineFields(body: string): InlineField[] {
 		const stripped = stripBlockComment(lines[i], inComment);
 		inComment = stripped.inComment;
 		if (stripped.text.trim().length === 0) continue;
+		if (opts.skipTaskLines && TASK_LINE_RE.test(stripped.text)) continue;
 		for (const f of parseLineFields(stripped.text)) out.push({ key: f.key, value: f.value, line: i });
 	}
 	return out;
@@ -305,12 +322,12 @@ export function collectInlineFields(fields: readonly InlineField[]): Record<stri
 	for (const f of fields) {
 		// Own keys only: `in` also sees Object.prototype, so `constructor:: x`
 		// was collected as [Function Object, "x"].
-		if (!Object.prototype.hasOwnProperty.call(out, f.key)) {
-			out[f.key] = f.value;
+		if (!hasOwnKey(out, f.key)) {
+			setOwn(out, f.key, f.value);
 			continue;
 		}
 		if (!repeated.has(f.key)) {
-			out[f.key] = [out[f.key]];
+			setOwn(out, f.key, [out[f.key]]);
 			repeated.add(f.key);
 		}
 		(out[f.key] as unknown[]).push(f.value);
@@ -327,12 +344,24 @@ export function collectInlineFields(fields: readonly InlineField[]): Record<stri
 export function addLowercaseAliases(fields: Record<string, unknown>): Record<string, unknown> {
 	for (const [key, value] of Object.entries(fields)) {
 		const lower = key.toLowerCase();
-		if (lower !== key && !(lower in fields)) fields[lower] = value;
+		// Own keys only: `"constructor" in {}` is true, so `Constructor::` never
+		// got its alias and `constructor` then read Object's function.
+		if (lower !== key && !hasOwnKey(fields, lower)) setOwn(fields, lower, value);
 	}
 	return fields;
 }
 
+export function hasOwnKey(obj: object, key: string): boolean {
+	return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+/** Assign as an OWN data property. Plain `obj[key] = v` with the key
+ * `__proto__` replaces the object's prototype instead of storing a field. */
+export function setOwn(obj: Record<string, unknown>, key: string, value: unknown): void {
+	Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true });
+}
+
 /** Convenience: body text → property map. */
-export function parseInlineFields(body: string): Record<string, unknown> {
-	return collectInlineFields(scanInlineFields(body));
+export function parseInlineFields(body: string, opts: InlineScanOptions = {}): Record<string, unknown> {
+	return collectInlineFields(scanInlineFields(body, opts));
 }

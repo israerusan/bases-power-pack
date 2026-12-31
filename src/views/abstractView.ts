@@ -5,6 +5,7 @@ import { formatCardField } from "../query/kanban";
 import { buildMarkdownTable } from "../query/export";
 import { renderSearchControl } from "./viewChrome";
 import * as rowActions from "./rowActions";
+import type { ResolvedView } from "./viewData";
 
 /** A drill-down request: the notes behind a clicked number, plus how to label the
  * panel that lists them. Returned lazily by a resolver so the panel can refresh
@@ -87,6 +88,11 @@ export abstract class PowerPackView extends ItemView {
 			this.renderErrorState(this.contentEl, String(error));
 		}
 		this.registerEvent(this.app.metadataCache.on("changed", () => this.scheduleRender()));
+		// "changed" never fires for a delete or a rename (the plugin's own vault
+		// handlers patch the snapshot for both, but nothing repainted): a deleted
+		// note's card stayed, and a renamed one kept its old name and path.
+		this.registerEvent(this.app.vault.on("delete", () => this.scheduleRender()));
+		this.registerEvent(this.app.vault.on("rename", () => this.scheduleRender()));
 	}
 
 	async onClose(): Promise<void> {
@@ -157,6 +163,18 @@ export abstract class PowerPackView extends ItemView {
 		return token !== this.renderToken;
 	}
 
+	/** The formulas of the base THIS view last rendered. Every menu and write of
+	 * the view decides "is this a formula?" against them, never against whatever
+	 * view happened to resolve last (see {@link resolveView}). */
+	protected viewFormulas: Record<string, string> = {};
+
+	/** Resolve this view's rows, remembering their formulas for its edit paths. */
+	protected async resolveView(): Promise<ResolvedView> {
+		const resolved = await this.plugin.getResolvedView();
+		this.viewFormulas = resolved.def.formulas ?? {};
+		return resolved;
+	}
+
 	/** The narrow env passed to the shared {@link rowActions} helpers. */
 	protected get rowEnv(): rowActions.RowActionEnv {
 		return { app: this.app, plugin: this.plugin };
@@ -179,11 +197,11 @@ export abstract class PowerPackView extends ItemView {
 	}
 
 	protected addCommonRowMenuItems(menu: Menu, row: Row, fields: string[], after: () => void): void {
-		rowActions.addCommonRowMenuItems(this.rowEnv, menu, row, fields, after);
+		rowActions.addCommonRowMenuItems(this.rowEnv, menu, row, fields, after, this.viewFormulas);
 	}
 
 	protected editFieldViaModal(row: Row, field: string, after: () => void): void {
-		rowActions.editFieldViaModal(this.rowEnv, row, field, after);
+		rowActions.editFieldViaModal(this.rowEnv, row, field, after, this.viewFormulas);
 	}
 
 	protected renameNote(row: Row, after: () => void): void {

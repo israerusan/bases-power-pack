@@ -24,6 +24,10 @@ export interface RawNote {
 	frontmatter: Record<string, unknown>;
 	/** Dataview-style `key:: value` fields parsed from the note body. */
 	inline?: Record<string, unknown>;
+	/** The inline fields of the body's NON-task lines only: the note's own
+	 * properties, without its tasks' `[key:: …]`. Set alongside `inline`; read
+	 * by `note.X` on a task row (and the write-side shadow check). */
+	noteInline?: Record<string, unknown>;
 	/** Checkbox lines in the body, when the task index is enabled. */
 	tasks?: TaskItem[];
 	/** Precomputed `file.inlinks` / `file.outlinks` etc. from the link graph. */
@@ -83,6 +87,26 @@ function fileProps(note: RawNote): Record<string, unknown> {
 	return props;
 }
 
+/**
+ * The frontmatter key a WRITE to field `name` should target, or null when the
+ * field is computed and can't be written. Mirrors the scope's read rules for
+ * Obsidian's `.base` namespaces: `formula.X` (and a bare formula name) and the
+ * computed `file.*` accessors are read-only; `note.X` is the property `X`,
+ * unless the note really has a flat key spelled `note.X` (which the scope reads
+ * first, so the write must go there too).
+ */
+export function writableFieldKey(
+	name: string,
+	formulas: Record<string, string> = {},
+	frontmatter: Record<string, unknown> = {}
+): string | null {
+	if (hasOwn(frontmatter, name)) return name;
+	if (COMPUTED_FILE_PROPS.has(name) || hasOwn(formulas, name)) return null;
+	if (name.startsWith("formula.") && name.length > 8) return null;
+	if (name.startsWith("note.") && name.length > 5) return name.slice(5);
+	return name;
+}
+
 /** Extra wiring a scope may be given: link traversal across notes. */
 export interface ScopeContext {
 	/** Resolve a wikilink target (basename or path) to that note's scope, so
@@ -109,27 +133,106 @@ export function makeScope(
 	overlay?: Record<string, unknown>
 ): EvalScope {
 	const base = { ...(note.inline ?? {}), ...note.frontmatter, ...fileProps(note), ...overlay };
+	return makeResolvingScope(base, [overlay, note.frontmatter, note.inline], formulas, ctx);
+}
+
+/**
+ * The resolution shared by note and task scopes, over a merged `base` map.
+ * `propertySources` are the user-property maps in priority order, used for the
+ * case-insensitive fallback.
+ *
+ *   1. an exact own key of `base`
+ *   2. an exact formula name
+ *   3. Obsidian's `.base` namespaces: `note.X` is the property X, `formula.X`
+ *      the formula X. (A real flat key `note.x` already won at step 1.)
+ *   4. a property whose name differs only in case (`Status` for `status`) —
+ *      an exact key always wins, and among case variants the higher-priority
+ *      source, then the first written, wins
+ *   5. `link.property` traversal
+ *
+ * `noteSources`, when given, is where `note.X` reads instead of the merged
+ * base: a task row passes its HOST note's frontmatter and inline fields, so
+ * `note.status` is the note's property even when the task line has its own
+ * `[status:: …]` (which wins for the bare name). With `noteSources` the
+ * `note.` / `formula.` namespaces are also resolved BEFORE the merged keys: a
+ * task line can carry a field literally named `note.status`, and it must not
+ * pass for the host note's property. Only the overlay (`propertySources[0]`,
+ * a FLATTEN binding, which may itself be spelled `note.x`) still wins.
+ */
+export function makeResolvingScope(
+	base: Record<string, unknown>,
+	propertySources: ReadonlyArray<Record<string, unknown> | undefined>,
+	formulas: Record<string, string>,
+	ctx?: ScopeContext,
+	noteSources?: ReadonlyArray<Record<string, unknown> | undefined>
+): EvalScope {
 	const memo = new Map<string, Value>();
 	const inProgress = new Set<string>();
+	let folded: Map<string, string> | null = null;
+
+	/** Lower-cased name → the key of `base` it folds to, built on first use. */
+	const foldedKey = (name: string): string | undefined => {
+		if (!folded) {
+			folded = new Map();
+			for (const source of propertySources) {
+				if (!source) continue;
+				for (const key of Object.keys(source)) {
+					const lower = key.toLowerCase();
+					if (!folded.has(lower) && hasOwn(base, key)) folded.set(lower, key);
+				}
+			}
+		}
+		return folded.get(name.toLowerCase());
+	};
+
+	const formula = (name: string): Value => {
+		if (memo.has(name)) return memo.get(name) ?? null;
+		if (inProgress.has(name)) return null; // cycle guard
+		inProgress.add(name);
+		let result: Value = null;
+		try {
+			result = compileExpression(formulas[name]).eval(scope);
+		} catch {
+			result = null;
+		}
+		inProgress.delete(name);
+		memo.set(name, result);
+		return result;
+	};
+
+	/** A user property by name: exact, then case-insensitive. */
+	const property = (name: string): { found: boolean; value?: unknown } => {
+		if (hasOwn(base, name)) return { found: true, value: base[name] };
+		const key = foldedKey(name);
+		return key !== undefined ? { found: true, value: base[key] } : { found: false };
+	};
 
 	const scope: EvalScope = {
 		get(name: string): unknown {
+			if (noteSources) {
+				const overlay = propertySources[0];
+				if (overlay && hasOwn(overlay, name)) return overlay[name];
+				if (name.startsWith("note.") && name.length > 5) {
+					const hit = lookupSources(noteSources, name.slice(5));
+					return hit.found ? hit.value : undefined;
+				}
+				if (name.startsWith("formula.") && name.length > 8 && hasOwn(formulas, name.slice(8))) {
+					return formula(name.slice(8));
+				}
+			}
 			// Own keys only: `in` also sees Object.prototype, so a property named
 			// `constructor` / `toString` resolved to an inherited function.
 			if (hasOwn(base, name)) return base[name];
-			if (hasOwn(formulas, name)) {
-				if (memo.has(name)) return memo.get(name);
-				if (inProgress.has(name)) return null; // cycle guard
-				inProgress.add(name);
-				let result: Value = null;
-				try {
-					result = compileExpression(formulas[name]).eval(scope);
-				} catch {
-					result = null;
-				}
-				inProgress.delete(name);
-				memo.set(name, result);
-				return result;
+			if (hasOwn(formulas, name)) return formula(name);
+			if (name.startsWith("note.") && name.length > 5) {
+				const hit = noteSources ? lookupSources(noteSources, name.slice(5)) : property(name.slice(5));
+				if (hit.found) return hit.value;
+			} else if (name.startsWith("formula.") && name.length > 8) {
+				const key = name.slice(8);
+				if (hasOwn(formulas, key)) return formula(key);
+			} else {
+				const key = foldedKey(name);
+				if (key !== undefined) return base[key];
 			}
 			// `project.status` — follow the link held in `project` and read the
 			// target note's property. Only reached when nothing above matched, so a
@@ -152,6 +255,25 @@ export function makeRow(
 	overlay?: Record<string, unknown>
 ): Row {
 	return { id: note.path, name: note.name, note, scope: makeScope(note, formulas, ctx, overlay) };
+}
+
+/** A property across `sources` (highest priority first): an exact key in any
+ * of them, else the first key that differs only by case. */
+function lookupSources(
+	sources: ReadonlyArray<Record<string, unknown> | undefined>,
+	name: string
+): { found: boolean; value?: unknown } {
+	for (const source of sources) {
+		if (source && hasOwn(source, name)) return { found: true, value: source[name] };
+	}
+	const lower = name.toLowerCase();
+	for (const source of sources) {
+		if (!source) continue;
+		for (const key of Object.keys(source)) {
+			if (key.toLowerCase() === lower) return { found: true, value: source[key] };
+		}
+	}
+	return { found: false };
 }
 
 function hasOwn(obj: object, key: string): boolean {

@@ -355,3 +355,138 @@ export function formatCardField(row: Row, field: string): string | null {
 function normalize(value: unknown): string {
 	return toStr(value).trim().toLocaleLowerCase();
 }
+
+/** The per-column presentation settings a column rename carries across. */
+export interface ColumnSettingsMaps {
+	kanbanColorOverrides: Record<string, string>;
+	kanbanColumnOrder: Record<string, string[]>;
+	kanbanWipLimits: Record<string, number>;
+	kanbanCollapsedColumns: Record<string, boolean>;
+	kanbanExtraColumns: Record<string, string[]>;
+}
+
+/** One slot's state before a rename: whether the map had the key, and its value. */
+interface SlotPrior<T> {
+	had: boolean;
+	value?: T;
+}
+
+/**
+ * What a column rename changed, recorded at the time so the undo can reverse
+ * exactly that and nothing the user did since. Returned by
+ * {@link renameColumnSettings}, consumed by {@link undoColumnRename}.
+ */
+export interface ColumnRenameRecord {
+	groupBy: string;
+	from: string;
+	to: string;
+	/** Per slot: did `from` have a value that moved to `to`, and what did `to`
+	 * hold before it was overwritten (a merge rename onto an existing column)? */
+	slots: {
+		colors: { moved: boolean; toPrior: SlotPrior<string> };
+		wip: { moved: boolean; toPrior: SlotPrior<number> };
+		collapsed: { moved: boolean; toPrior: SlotPrior<boolean> };
+	};
+	/** `from`'s index in the group's column order (-1: not there), and whether
+	 * `to` was already in it. */
+	order: { fromIndex: number; toBefore: boolean };
+	/** The same for the extra-columns list. */
+	extra: { fromIndex: number; toBefore: boolean };
+}
+
+const hasOwnKey = (m: object, k: string): boolean => Object.prototype.hasOwnProperty.call(m, k);
+
+/**
+ * Carry a column's identity across a rename of its value: color, WIP limit,
+ * collapsed state, position, and (for a user-added empty column) its entry in
+ * the extra-columns list, which would otherwise linger as an empty "from".
+ * Returns what changed, for {@link undoColumnRename}.
+ */
+export function renameColumnSettings(maps: ColumnSettingsMaps, groupBy: string, from: string, to: string): ColumnRenameRecord {
+	const move = <T>(m: Record<string, T>): { moved: boolean; toPrior: SlotPrior<T> } => {
+		const toPrior: SlotPrior<T> = hasOwnKey(m, to) ? { had: true, value: m[to] } : { had: false };
+		if (!hasOwnKey(m, from)) return { moved: false, toPrior };
+		m[to] = m[from];
+		delete m[from];
+		return { moved: true, toPrior };
+	};
+	const record: ColumnRenameRecord = {
+		groupBy,
+		from,
+		to,
+		slots: {
+			colors: move(maps.kanbanColorOverrides),
+			wip: move(maps.kanbanWipLimits),
+			collapsed: move(maps.kanbanCollapsedColumns),
+		},
+		order: { fromIndex: -1, toBefore: false },
+		extra: { fromIndex: -1, toBefore: false },
+	};
+	const order = maps.kanbanColumnOrder[groupBy];
+	if (order) {
+		record.order = { fromIndex: order.indexOf(from), toBefore: order.includes(to) };
+		maps.kanbanColumnOrder[groupBy] = dedupe(order.map((n) => (n === from ? to : n)));
+	}
+	const extra = maps.kanbanExtraColumns[groupBy];
+	if (extra && extra.includes(from)) {
+		record.extra = { fromIndex: extra.indexOf(from), toBefore: extra.includes(to) };
+		maps.kanbanExtraColumns[groupBy] = dedupe(extra.map((n) => (n === from ? to : n)));
+	}
+	return record;
+}
+
+/**
+ * Undo a column rename's settings against the settings as they are NOW,
+ * reversing only what the rename did (see {@link ColumnRenameRecord}):
+ *
+ *   - a slot that moved goes back to `from` (with any later edit made to it
+ *     under its new name), unless `from` has a value of its own again — the
+ *     user re-created that column since, and their newer value stays;
+ *   - `to` gets back what it held before (nothing, or, after a merge rename
+ *     onto an existing column, that column's own color / WIP / collapse);
+ *   - in the column order and extra-columns list, `from` comes back where it
+ *     was (in place of `to` when `to` was new, so a later reorder survives),
+ *     and `to` stays only if it was there before.
+ *
+ * Nothing happens when every note restore of the entry was refused: those
+ * cards still say `to`, and the column's settings stay with them. Returns
+ * whether anything was undone.
+ */
+export function undoColumnRename(
+	maps: ColumnSettingsMaps,
+	record: ColumnRenameRecord,
+	outcome: { restored: number; total: number }
+): boolean {
+	if (outcome.total > 0 && outcome.restored === 0) return false;
+	const { from, to, groupBy } = record;
+	const back = <T>(m: Record<string, T>, slot: { moved: boolean; toPrior: SlotPrior<T> }): void => {
+		// A slot the rename never moved was never touched under `to` by it either:
+		// whatever `to` holds now is a later edit, and it stays.
+		if (!slot.moved) return;
+		if (!hasOwnKey(m, from) && hasOwnKey(m, to)) m[from] = m[to];
+		if (slot.toPrior.had) m[to] = slot.toPrior.value as T;
+		else delete m[to];
+	};
+	back(maps.kanbanColorOverrides, record.slots.colors);
+	back(maps.kanbanWipLimits, record.slots.wip);
+	back(maps.kanbanCollapsedColumns, record.slots.collapsed);
+	const list = (names: string[], info: { fromIndex: number; toBefore: boolean }): string[] => {
+		let out = [...names];
+		if (!out.includes(from)) {
+			const at = out.indexOf(to);
+			if (!info.toBefore && at >= 0) out[at] = from;
+			else out.splice(Math.min(info.fromIndex, out.length), 0, from);
+		}
+		if (!info.toBefore) out = out.filter((n) => n !== to);
+		return dedupe(out);
+	};
+	const order = maps.kanbanColumnOrder[groupBy];
+	if (order && record.order.fromIndex >= 0) maps.kanbanColumnOrder[groupBy] = list(order, record.order);
+	const extra = maps.kanbanExtraColumns[groupBy];
+	if (extra && record.extra.fromIndex >= 0) maps.kanbanExtraColumns[groupBy] = list(extra, record.extra);
+	return true;
+}
+
+function dedupe(names: string[]): string[] {
+	return [...new Set(names)];
+}

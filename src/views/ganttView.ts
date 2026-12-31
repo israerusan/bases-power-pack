@@ -25,6 +25,7 @@ import {
 } from "../query/gantt";
 import { rescheduleDateValue, toIsoDateKey, todayIso } from "../query/dates";
 import { writeRowFields } from "./viewData";
+import { lookupFieldCI, taskItemOf } from "../query/flatten";
 import { renderContextControls, renderPropertySelect, renderRollupBar, renderSelect } from "./viewChrome";
 
 export const VIEW_TYPE_GANTT = "bpp-gantt-view";
@@ -58,6 +59,8 @@ export class GanttView extends PowerPackView {
 	 * metadata render doesn't snap the timeline back to day 0 AND a zoom change keeps the
 	 * same date centered instead of restoring a now-meaningless pixel offset. */
 	private pendingCenterDay: number | null = null;
+	/** A keyboard move/resize is being written; see the bar keydown handler. */
+	private keyMovePending = false;
 	/** Bar to re-focus after the next render — set by the keyboard move/resize
 	 * path so arrow-key scheduling isn't single-shot (render() empties the
 	 * container, which would drop focus to the body). Same pattern as the
@@ -116,7 +119,7 @@ export class GanttView extends PowerPackView {
 			return;
 		}
 
-		const resolved = await this.plugin.getResolvedView();
+		const resolved = await this.resolveView();
 		if (this.isStale(token)) return;
 
 		// Capture the currently-focused bar BEFORE empty() destroys it, so ANY
@@ -440,6 +443,7 @@ export class GanttView extends PowerPackView {
 		}
 		await writeRowFields(this.plugin, succ, [{ key: prop, value: next }], {
 			label: `Link "${succ.name}" after "${pred.name}"`,
+			formulas: this.viewFormulas,
 		});
 		await this.render();
 	}
@@ -447,10 +451,19 @@ export class GanttView extends PowerPackView {
 	private async unlinkRows(pred: Row, succ: Row): Promise<void> {
 		const prop = this.plugin.settings.kanbanDependsProp.trim();
 		if (!prop) return;
+		// A task that inherits its dependency list from its note has nothing on its
+		// own line to remove: writing the shortened list there would give the task an
+		// own (often empty) value while the note and its sibling tasks keep the link.
+		const task = taskItemOf(succ);
+		if (task && !lookupFieldCI(task.fields, prop).found) {
+			new Notice(`"${succ.name}" inherits "${prop}" from the note "${succ.note.name}". Remove the dependency there.`);
+			return;
+		}
 		const next = removeDependency(succ.scope.get(prop), pred.name);
 		if (next === null) return void this.render();
 		await writeRowFields(this.plugin, succ, [{ key: prop, value: next }], {
 			label: `Unlink "${succ.name}" from "${pred.name}"`,
+			formulas: this.viewFormulas,
 		});
 		await this.render();
 	}
@@ -692,11 +705,22 @@ export class GanttView extends PowerPackView {
 				} else if (evt.key === "ArrowRight" || evt.key === "ArrowLeft") {
 					evt.preventDefault();
 					const delta = evt.key === "ArrowRight" ? 1 : -1;
+					// One key move at a time. `row` is the value this bar was rendered
+					// with; a second press (or key auto-repeat) before the write's
+					// re-render replaces the bar would compute the same target again, so
+					// ArrowRight x4 moved one or two days, and each no-op pushed an undo
+					// entry. Presses while a move is pending are dropped.
+					if (this.keyMovePending) return;
+					this.keyMovePending = true;
 					// Re-focus this bar after the write's re-render so a second arrow
 					// press keeps working (the render otherwise drops focus to body).
 					this.focusBarId = row.id;
-					if (evt.shiftKey) void this.applyResize(row, startProp, endProp, delta);
-					else void this.applyMove(row, startProp, endProp, delta);
+					const move = evt.shiftKey
+						? this.applyResize(row, startProp, endProp, delta)
+						: this.applyMove(row, startProp, endProp, delta);
+					void move.finally(() => {
+						this.keyMovePending = false;
+					});
 				} else if (evt.key === "ContextMenu" || (evt.key === "F10" && evt.shiftKey)) {
 					evt.preventDefault();
 					openMenu(barEl);
@@ -852,6 +876,7 @@ export class GanttView extends PowerPackView {
 				}
 				void writeRowFields(this.plugin, row, [{ key: prop, value: rescheduleDateValue(raw, key) }], {
 					label: `Set ${which} date`,
+					formulas: this.viewFormulas,
 				}).then(() => this.render());
 			},
 		}).open();
@@ -868,7 +893,7 @@ export class GanttView extends PowerPackView {
 		// (start and end are distinct keys, so no same-key-twice ambiguity).
 		const writes = [{ key: startProp, value: rescheduleDateValue(startRaw, moved.start) }];
 		if (moved.end !== null) writes.push({ key: endProp, value: rescheduleDateValue(endRaw, moved.end) });
-		await writeRowFields(this.plugin, row, writes, { label: `Move "${row.name}"` });
+		await writeRowFields(this.plugin, row, writes, { label: `Move "${row.name}"`, formulas: this.viewFormulas });
 		await this.render();
 	}
 
@@ -881,6 +906,7 @@ export class GanttView extends PowerPackView {
 		const nextEnd = resizeBarEnd(startIso, endIso, deltaDays);
 		await writeRowFields(this.plugin, row, [{ key: endProp, value: rescheduleDateValue(endRaw, nextEnd) }], {
 			label: `Resize "${row.name}"`,
+			formulas: this.viewFormulas,
 		});
 		await this.render();
 	}

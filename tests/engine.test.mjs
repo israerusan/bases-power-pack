@@ -46,6 +46,7 @@ await build({
 			export * as dql from "./src/query/dql.ts";
 			export * as taskRow from "./src/model/taskRow.ts";
 			export * as rowId from "./src/model/rowId.ts";
+			export * as settingsStore from "./src/settingsStore.ts";
 		`,
 		resolveDir: root,
 		loader: "ts",
@@ -58,7 +59,7 @@ await build({
 });
 
 const m = await import(`file://${outfile.replace(/\\/g, "/")}`);
-const { expr, filter, rollup, gantt, dates, inlineEdit, automation, undo, search, wip, hierarchy, kanban, swimlane, cardLayout, relations, ganttLinks, analytics, autoscroll, colorRules, pivot, dashboard, gallery, ranking, exporter, feed, kanbanActions, base, resolve, rowmod, inlineFields, tasks, flatten, linkIndex, dql, taskRow, rowId } = m;
+const { expr, filter, rollup, gantt, dates, inlineEdit, automation, undo, search, wip, hierarchy, kanban, swimlane, cardLayout, relations, ganttLinks, analytics, autoscroll, colorRules, pivot, dashboard, gallery, ranking, exporter, feed, kanbanActions, base, resolve, rowmod, inlineFields, tasks, flatten, linkIndex, dql, taskRow, rowId, settingsStore } = m;
 
 /** Build a Row-like object with the given frontmatter/name for the pure engines. */
 function makeTestRow(name, fm) {
@@ -1243,8 +1244,8 @@ const fresh = [
 ];
 assert.deepEqual(
 	ranking.planReorder(fresh, "z", 0),
-	[{ id: "z", rank: 0 }, { id: "x", rank: 1000 }, { id: "y", rank: 2000 }],
-	"unranked column renumbers in the new order"
+	[{ id: "z", rank: 0 }],
+	"unranked column: only the moved card is ranked; the unranked tail already sorts after it"
 );
 assert.deepEqual(ranking.planReorder(fresh, "x", 0), [], "dropping a card onto its own slot writes nothing (no phantom renumber)");
 assert.deepEqual(ranking.planReorder(items, "b", 1), [], "no-op move in a ranked column writes nothing");
@@ -2731,7 +2732,7 @@ assert.deepEqual(
 	"a row that wasn't flattened (e.g. the native Bases view) writes as before"
 );
 const marked = flatten.flattenElementWrites(elemRows[1], [{ key: "assignees", value: "Carol" }, { key: "status", value: "x" }]);
-assert.deepEqual(marked[0].listElement, { value: "Bob" }, "a write to the binding is marked with this row's element");
+assert.deepEqual(marked[0].listElement, { value: "Bob", fromList: true }, "a write to the binding is marked with this row's element (flattened from a list)");
 assert.equal(marked[1].listElement, undefined, "other writes are left alone");
 const aliased = { ...elemRows[1], flatten: { binding: "person", expression: "assignees" } };
 assert.equal(flatten.flattenElementWrites(aliased, [{ key: "person", value: "Carol" }]), null, "an aliased binding has no property to write");
@@ -2947,4 +2948,81 @@ console.log("engine tests passed");
 		{ value: ["[[Q1, Planning]]", "[[Beta]]"], remove: false },
 		"list edit keeps a comma-bearing wikilink as one item"
 	);
+}
+
+// ---- settings persistence (data.json) --------------------------------------
+// Obsidian's loadData resolves undefined for a corrupt file and saveData never
+// rejects, so the plugin reads and writes data.json itself. These pin that a
+// corrupt file is never silently replaced with defaults.
+{
+	const DIR = ".obsidian/plugins/bases-power-pack";
+	const disk = (files, { readFails = false, writeFails = false } = {}) => ({
+		files: new Map(Object.entries(files)),
+		exists(p) {
+			return Promise.resolve(this.files.has(p));
+		},
+		read(p) {
+			return readFails ? Promise.reject(new Error("EBUSY")) : Promise.resolve(this.files.get(p));
+		},
+		write(p, d) {
+			if (writeFails) return Promise.reject(new Error("ENOSPC"));
+			this.files.set(p, d);
+			return Promise.resolve();
+		},
+	});
+	const { loadSettingsFile, SerialWriter } = settingsStore;
+
+	// Fresh install: no file is not an error.
+	assert.deepEqual(await loadSettingsFile(disk({}), DIR, 1), { kind: "ok", data: null });
+	// Valid settings load as-is.
+	const good = await loadSettingsFile(disk({ [`${DIR}/data.json`]: '{"isPro":true}' }), DIR, 1);
+	assert.deepEqual(good, { kind: "ok", data: { isPro: true } });
+	// Truncated: copied aside, byte for byte, before anything can overwrite it.
+	const trunc = disk({ [`${DIR}/data.json`]: '{"savedFilters": [{"id": "x' });
+	const rec = await loadSettingsFile(trunc, DIR, 42);
+	assert.equal(rec.kind, "recovered");
+	assert.equal(rec.backupPath, `${DIR}/data.unreadable-42.json`);
+	assert.equal(trunc.files.get(rec.backupPath), '{"savedFilters": [{"id": "x', "the copy is the original bytes");
+	// Cannot be read, or cannot be copied: the caller must hold writes.
+	const busy = disk({ [`${DIR}/data.json`]: "{}" }, { readFails: true });
+	assert.equal((await loadSettingsFile(busy, DIR, 1)).kind, "unreadable");
+	const full = disk({ [`${DIR}/data.json`]: "{not json" }, { writeFails: true });
+	assert.equal((await loadSettingsFile(full, DIR, 1)).kind, "unreadable", "no copy kept -> unreadable");
+
+	// SerialWriter: one write at a time, each writing the state at its turn.
+	let inFlight = 0;
+	let maxInFlight = 0;
+	const landed = [];
+	let slow = true;
+	const w = new SerialWriter(async (d) => {
+		inFlight++;
+		maxInFlight = Math.max(maxInFlight, inFlight);
+		if (slow) {
+			slow = false;
+			await new Promise((r) => setTimeout(r, 20));
+		}
+		landed.push(d);
+		inFlight--;
+	});
+	let state = "v1";
+	const a = w.write(() => state);
+	state = "v2";
+	const b = w.write(() => state);
+	await Promise.all([a, b]);
+	assert.equal(maxInFlight, 1, "never two writes at once");
+	assert.equal(landed[landed.length - 1], "v2", "the newest state lands last");
+
+	// A failed write rejects to its caller and does not block the next one.
+	let failNext = true;
+	const w2 = new SerialWriter((d) => {
+		if (failNext) {
+			failNext = false;
+			return Promise.reject(new Error("ENOSPC"));
+		}
+		landed.push(d);
+		return Promise.resolve();
+	});
+	await assert.rejects(w2.write(() => "x"), /ENOSPC/);
+	await w2.write(() => "after");
+	assert.equal(landed[landed.length - 1], "after", "the queue recovers after a failure");
 }

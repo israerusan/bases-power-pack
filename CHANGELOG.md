@@ -3,6 +3,88 @@
 All notable changes to Bases Power Pack are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.31.0] - 2026-12-31
+
+A hardening release: four rounds of outside-model review (Codex, Copilot) plus
+independent code reviewers, checked live in Obsidian 1.15.1.
+
+### Fixed — data loss
+- **A settings file that can't be read is no longer replaced with defaults.** If
+  `data.json` was truncated by a crash or a sync conflict, the plugin loaded
+  defaults and the next save of anything wrote them over your saved filters,
+  column sets, automations and license key. The unreadable file is now kept as
+  `data.unreadable-<time>.json`; if even that fails, nothing is saved until you
+  reload Obsidian. A save that fails now tells you instead of failing silently.
+- **Undo no longer overwrites edits made after the change.** Undoing a card move
+  used to write the old value back even if you (or another plugin) had changed
+  the note since. Undo now checks each field still holds what the plugin wrote,
+  and skips that note with a message if it doesn't.
+- **Edits and undo run one at a time.** A bulk move and an edit made while it was
+  running could leave undo restoring the wrong value; two quick Undo clicks
+  could scramble each other.
+- **A task card can no longer write to its twin.** With two tasks of the same
+  text, deleting one while its card was still on screen let the next edit of
+  that card change the other task. Such writes are now refused until the view
+  refreshes.
+- **Inline fields are no longer shadowed.** Moving a card whose value lives in a
+  body `key:: value` field (or a FLATTEN list built from inline fields) wrote a
+  frontmatter key that hid the body value, and a list collapsed to one item.
+  Those writes are now refused with an explanation.
+- **Formula fields can't be edited by accident.** "Edit field…" was offered for a
+  base formula, and saving it wrote a frontmatter key that silently replaced
+  the formula for that note.
+- **Column rename works on task boards and FLATTEN boards**, edits the task lines
+  and list elements it should, and undoing it restores the column's color, WIP
+  limit, position and collapsed state without undoing later changes.
+- **One card drop no longer rewrites a whole column.** Dropping a card into a
+  column of unranked cards wrote a rank to every card in it (thousands of note
+  writes on a big backlog); only the cards that need a rank get one.
+- A stale FLATTEN card no longer replaces a value that someone changed to a
+  single item; a field spelled `Status:` is updated instead of a duplicate
+  `status:` being added; on a task line with `[Status:: …]` and `[status:: …]`
+  the right one is edited.
+
+### Fixed
+- **Bases made in Obsidian now work in the Pro views.** Filters and formulas
+  written in Obsidian's own syntax (`file.inFolder("…")`, `file.hasTag`,
+  `file.hasLink`, `file.hasProperty`, `note.status`, `formula.total`, `now()`,
+  `.contains()`, `.isEmpty()`, `.startsWith()`, `.endsWith()`, `.lower()`,
+  `.upper()`, and date ± `"1 week"`) matched nothing, so the board was empty.
+  A filter, formula or color rule that can't be understood is now reported
+  instead of quietly emptying the view.
+- **`due < today()` no longer matches notes with no due date**, so an "Overdue"
+  filter or color rule stops flagging every undated card. (Any `<`, `>`, `<=`,
+  `>=` comparison with a missing value is now false.)
+- **Dates no longer shift by a day outside UTC.** `date()` on a date-time such as
+  `2026-06-01T09:00` was compared and shifted by its UTC day.
+- `file.mtime` / `file.ctime` can be compared with dates and passed to `date()`.
+- Impossible dates such as `2026-02-31` are ignored instead of shown as March 3
+  on the Gantt chart (where a drag could write the shifted date back).
+- **DQL import:** `WHERE !…` clauses were dropped without a word, and `TASK`
+  queries used Dataview field names (`completed`, `text`, `status`) that task
+  rows don't have, giving an empty view. Both now convert, and anything that
+  can't is reported.
+- An emoji date or priority inside an inline-code span on a task line is no
+  longer treated as the task's metadata (or rewritten by a reschedule).
+- The Outline view no longer slows to a crawl, or crashes, on deep parent
+  chains, and no longer marks a note as part of a cycle just because it leads
+  into one.
+- Views now repaint when a note is deleted or renamed outside them.
+- Quick-add: a column name with `/` or `:` no longer breaks the new note's path,
+  and quick-add on a task board creates a task the board shows.
+- Gantt keyboard moves no longer skip days when keys repeat, and no longer push
+  no-op entries that evicted your undo history.
+- A note whose body couldn't be read is retried instead of staying blank, and
+  you're told how many couldn't be read.
+- Fields named like built-in JavaScript properties (`constructor`) work.
+
+### Changed
+- A write that changes a value's type (`5` → `"5"`) is now a real edit.
+- On task rows, `note.status` reads the host note's own property.
+- Faster: the group-by key list is cached, broken expressions are no longer
+  re-parsed for every row, and a resolve that raced a note change is no longer
+  cached with stale data.
+
 ## [1.30.1] - 2026-11-28
 
 Fixes from an outside-model review (Grok, Copilot).

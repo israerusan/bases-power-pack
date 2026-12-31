@@ -23,7 +23,10 @@ import {
 	addLowercaseAliases,
 	isValidKey,
 	fencedLines,
+	hasOwnKey,
+	maskCodeSpans,
 	scanLineFieldSpans,
+	setOwn,
 	stripBlockComment,
 	type LineFieldSpan,
 } from "./inlineFields";
@@ -57,6 +60,15 @@ export interface TaskItem {
 	tags: string[];
 	/** Inline fields + emoji metadata parsed off this line. */
 	fields: Record<string, unknown>;
+	/** Another live task in the note had the same text (the same base hash)
+	 * when this was parsed. Such a task can only be told from its twin by its
+	 * exact line, so a write to it requires that line even after the twin is
+	 * gone (see {@link relocateTask}). Optional so hand-built items still type. */
+	twinned?: boolean;
+	/** How many live tasks in the note (this one included) had this task's
+	 * text when it was parsed. Byte-identical twins can only be told apart by
+	 * this count: see {@link relocateTask}. */
+	twinCount?: number;
 }
 
 /** `- [ ] text`, `* [x] text`, `1. [/] text` — indent, marker, status, text.
@@ -127,13 +139,19 @@ export interface EmojiSpan {
  */
 export function emojiSpans(text: string): EmojiSpan[] {
 	const spans: EmojiSpan[] = [];
+	// Inline code is prose, not metadata: `Document \`📅 2026-01-01\`` has no due
+	// date, and a reschedule must not rewrite the example inside the backticks.
+	// The scan runs on the code-masked text (same length, so every offset is an
+	// offset into `text`), with the one code-span definition the field scanner
+	// uses. Reader, stripper and writer all come through here.
+	const visible = maskCodeSpans(text);
 	for (const { emoji, key, kind } of TASK_EMOJI) {
 		let from = 0;
 		for (;;) {
-			const idx = text.indexOf(emoji, from);
+			const idx = visible.indexOf(emoji, from);
 			if (idx < 0) break;
 			from = idx + emoji.length;
-			const m = EMOJI_VALUE_RE[kind].exec(text.slice(from));
+			const m = EMOJI_VALUE_RE[kind].exec(visible.slice(from));
 			if (!m) continue;
 			spans.push({ key, emoji, value: m[1], start: idx, end: from + m[0].length });
 			break; // first valid occurrence of each emoji wins
@@ -150,6 +168,27 @@ export const TASK_PRIORITY: ReadonlyArray<{ emoji: string; value: string }> = [
 	{ emoji: "🔽", value: "low" },
 	{ emoji: "⏬", value: "lowest" },
 ];
+
+/** Every priority emoji outside inline code, in source order. A priority carries
+ * no value, so the symbol alone is the span. Shares {@link emojiSpans}'s
+ * code-span masking, for the same reason. */
+export function prioritySpans(text: string): Array<{ emoji: string; value: string; start: number; end: number }> {
+	const visible = maskCodeSpans(text);
+	const out: Array<{ emoji: string; value: string; start: number; end: number }> = [];
+	for (const { emoji, value } of TASK_PRIORITY) {
+		for (let at = visible.indexOf(emoji); at >= 0; at = visible.indexOf(emoji, at + emoji.length)) {
+			out.push({ emoji, value, start: at, end: at + emoji.length });
+		}
+	}
+	return out.sort((a, b) => a.start - b.start);
+}
+
+/** The priority a line carries: the first of the five, in TASK_PRIORITY order,
+ * that appears outside code — or undefined. */
+function linePriority(text: string): { emoji: string; value: string } | undefined {
+	const spans = prioritySpans(text);
+	return TASK_PRIORITY.find((p) => spans.some((s) => s.emoji === p.emoji));
+}
 
 /** The reserved `task.*` identifiers whose write edits the checkbox itself
  * rather than an inline field. */
@@ -256,15 +295,45 @@ function liveTaskHashes(lines: readonly string[]): Array<{ line: number; base: s
  * a write land on the wrong task. Returns -1 when the task is gone — the caller
  * must then refuse the write rather than corrupt an unrelated line.
  */
-export function relocateTask(lines: readonly string[], ref: TaskRef): number {
+export function relocateTask(
+	lines: readonly string[],
+	ref: TaskRef,
+	expectRaw?: string,
+	/** What the view knew about the task's twins when it rendered it: the
+	 * number of live tasks sharing its text (TaskItem.twinCount), or just
+	 * whether it had one (TaskItem.twinned). Undefined: unknown. */
+	rendered?: number | boolean
+): number {
+	const renderedCount = typeof rendered === "number" ? rendered : undefined;
+	const hadTwin = rendered === true || (renderedCount !== undefined && renderedCount > 1);
 	const live = liveTaskHashes(lines);
 	const atLine = live.find((t) => t.line === ref.line);
-	if (atLine && atLine.hash === ref.hash) return ref.line;
+	if (atLine && atLine.hash === ref.hash) {
+		// A twin can take over a deleted task's line AND its occurrence hash
+		// (delete the first of two "Review" tasks: the second becomes occurrence 0
+		// on the same line). When the task has, or HAD, a twin, the line must also
+		// still be the one the view rendered, or the write would land on the other
+		// task. "Had" matters: once the first twin is deleted the survivor is the
+		// only task with that text, so the live file alone can't tell them apart.
+		const liveCount = live.filter((t) => t.base === atLine.base).length;
+		if ((hadTwin || liveCount > 1) && expectRaw !== undefined && lines[ref.line] !== expectRaw) return -1;
+		// Byte-identical twins (`- [ ] Review` twice) defeat the line check too:
+		// the survivor sits on the same line with the same hash AND the same text.
+		// What still differs is how many of them there are. A twin count that
+		// changed since the render means the occurrence numbering moved under the
+		// ref, so the write is refused rather than guessed.
+		// This also covers a task that was UNIQUE when rendered and has since had
+		// an identical copy inserted above it: the copy now holds its line, hash
+		// and text.
+		if (renderedCount !== undefined && liveCount !== renderedCount) return -1;
+		return ref.line;
+	}
 	// The task moved. Only act when the answer is UNAMBIGUOUS. A task with an
-	// identical twin is refused outright once it has moved: adding or deleting
-	// a twin above it shifts which occurrence is which, so its ordinal can no
-	// longer be trusted. A refused write is a visible no-op; a wrong write
-	// silently corrupts a note.
+	// identical twin, now or when it was rendered, is refused outright once it
+	// has moved: adding or deleting a twin above it shifts which occurrence is
+	// which, so its ordinal can no longer be trusted. A refused write is a
+	// visible no-op; a wrong write silently corrupts a note.
+	if (hadTwin) return -1;
 	const hits = live.filter((t) => t.hash === ref.hash);
 	if (hits.length !== 1) return -1;
 	if (live.filter((t) => t.base === hits[0].base).length > 1) return -1;
@@ -288,13 +357,13 @@ export function stripTaskMetadata(text: string): string {
 		...scanLineFieldSpans(text)
 			.filter((s) => s.wrapper !== "line")
 			.map((s) => ({ start: s.start, end: s.end })),
+		// A priority emoji carries no value, so the symbol alone is the metadata.
+		...prioritySpans(text).map((s) => ({ start: s.start, end: s.end })),
 	]);
 	let out = text;
 	for (let i = spans.length - 1; i >= 0; i--) {
 		out = `${out.slice(0, spans[i].start)} ${out.slice(spans[i].end)}`;
 	}
-	// A priority emoji carries no value, so the symbol alone is the metadata.
-	for (const { emoji } of TASK_PRIORITY) out = out.split(emoji).join(" ");
 	out = out.replace(BLOCK_ID_RE, "");
 	return out.replace(/\s+/g, " ").trim();
 }
@@ -320,19 +389,17 @@ export function readTaskFields(text: string): Record<string, unknown> {
 	// The whole-line `key:: value` form is skipped: on a task line it IS the
 	// task's text (stripTaskMetadata keeps it and the writer never edits it), so
 	// reading it as a field would show a value no write could ever change.
+	// Own-key checks throughout: `"constructor" in {}` is true, so a
+	// `[constructor:: x]` field used to be skipped outright.
 	for (const f of scanLineFieldSpans(text)) {
-		if (f.wrapper !== "line" && !(f.key in fields)) fields[f.key] = f.value;
+		if (f.wrapper !== "line" && !hasOwnKey(fields, f.key)) setOwn(fields, f.key, f.value);
 	}
 	for (const span of emojiSpans(text)) {
-		if (!(span.key in fields)) fields[span.key] = span.value;
+		if (!hasOwnKey(fields, span.key)) setOwn(fields, span.key, span.value);
 	}
-	if (!("priority" in fields)) {
-		for (const { emoji, value } of TASK_PRIORITY) {
-			if (text.includes(emoji)) {
-				fields.priority = value;
-				break;
-			}
-		}
+	if (!hasOwnKey(fields, "priority")) {
+		const p = linePriority(text);
+		if (p) fields.priority = p.value;
 	}
 	return addLowercaseAliases(fields);
 }
@@ -413,6 +480,12 @@ export function parseTasks(body: string, path: string, noteName: string): TaskIt
 			fields: readTaskFields(rawText),
 		});
 	});
+	// Twins share a base text hash (only their occurrence hashes differ), and
+	// `seen` now holds how many live tasks carry each one.
+	for (const t of out) {
+		t.twinCount = seen.get(hashTaskText(t.text)) ?? 1;
+		t.twinned = t.twinCount > 1;
+	}
 	return out;
 }
 
@@ -426,7 +499,7 @@ export interface TaskWrite {
 	remove?: boolean;
 	/** Edit ONE element of the list at `key` (a FLATTEN row's element), resolved
 	 * against the line as it is when the write lands. */
-	listElement?: { value: unknown };
+	listElement?: { value: unknown; fromList?: boolean };
 }
 
 function valueToText(value: unknown): string {
@@ -536,7 +609,9 @@ export function applyTaskWrites(raw: string, writes: readonly TaskWrite[]): Task
 		// A field that isn't on the line is inherited from the note; writing it
 		// here is a plain task-level value, and the note's list is untouched.
 		const current = lookupField(readTaskFields(TASK_RE.exec(raw)?.[3] ?? ""), plain.key);
-		return current.found ? listElementWrite(current.value, listElement.value, plain) : plain;
+		return current.found
+			? listElementWrite(current.value, listElement.value, plain, listElement.fromList === true)
+			: plain;
 	});
 	if (batch.some((w) => w === null)) return { raw, inverse: [], refused: "that value is no longer in its list" };
 	for (const write of batch as TaskWrite[]) {
@@ -548,6 +623,9 @@ export function applyTaskWrites(raw: string, writes: readonly TaskWrite[]): Task
 			if (char === null) return { raw, inverse: [], refused: "a checkbox holds a single character" };
 			line = setTaskStatusChar(line, char);
 			continue;
+		}
+		if (ambiguousFieldSpans(line, write)) {
+			return { raw, inverse: [], refused: `the task has two "${write.key}" fields that differ only by case` };
 		}
 		line = writeOneField(line, write);
 	}
@@ -641,13 +719,21 @@ function checkTaskWrite(before: string, after: string, writes: readonly TaskWrit
 		const now = count(after, delim);
 		if (now > was || now % 2 !== was % 2) return "the value would open a comment or code span";
 	}
-	const written = new Set(writes.map((w) => w.key.toLowerCase()));
+	// The spellings a write may change: the field it really edited (the span
+	// the writer chose, through the same parse), that field's lower-case alias,
+	// and the key as written. `[Status:: A] [status:: B]` written as `status`
+	// may change `status` only; `Status` must read back exactly as before.
+	const written = new Set<string>();
+	for (const w of writes) {
+		const edited = fieldSpan(b[3], w.key)?.key ?? w.key;
+		for (const k of [w.key, edited, edited.toLowerCase()]) written.add(k);
+	}
 	const fieldsBefore = readTaskFields(b[3]);
 	const fieldsAfter = readTaskFields(a[3]);
 	// Both directions: a value can also SMUGGLE IN a field (`[due:: …]` inside a
 	// round field, or a priority emoji), not only disturb an existing one.
 	for (const key of new Set([...Object.keys(fieldsBefore), ...Object.keys(fieldsAfter)])) {
-		if (written.has(key.toLowerCase())) continue;
+		if (written.has(key)) continue;
 		if (JSON.stringify(fieldsAfter[key]) !== JSON.stringify(fieldsBefore[key])) {
 			return `the value would disturb another field ("${key}")`;
 		}
@@ -683,14 +769,21 @@ export type SpliceStatus = "written" | "unchanged" | "notfound" | "refused";
 export function spliceTaskLine(
 	data: string,
 	ref: TaskRef,
-	writes: readonly TaskWrite[]
-): { text: string; inverse: TaskWrite[]; status: SpliceStatus; reason?: string } {
+	writes: readonly TaskWrite[],
+	/** The task line exactly as the view rendered it (TaskItem.raw). Pass it
+	 * whenever it is known: it is what tells a task from a twin that has taken
+	 * its place. See {@link relocateTask}. */
+	expectRaw?: string,
+	/** The task's twin count when rendered (TaskItem.twinCount), or whether
+	 * it had a twin (TaskItem.twinned). See {@link relocateTask}. */
+	renderedTwins?: number | boolean
+): { text: string; inverse: TaskWrite[]; status: SpliceStatus; reason?: string; line?: string } {
 	// Odd indices are the line separators.
 	const parts = data.split(/(\r?\n)/);
 	const lines: string[] = [];
 	for (let i = 0; i < parts.length; i += 2) lines.push(parts[i]);
 
-	const idx = relocateTask(lines, ref);
+	const idx = relocateTask(lines, ref, expectRaw, renderedTwins);
 	if (idx < 0) return { text: data, inverse: [], status: "notfound" };
 
 	const result = applyTaskWrites(lines[idx], writes);
@@ -698,11 +791,13 @@ export function spliceTaskLine(
 	if (result.raw === lines[idx]) return { text: data, inverse: [], status: "unchanged" };
 
 	parts[idx * 2] = result.raw;
-	return { text: parts.join(""), inverse: result.inverse, status: "written" };
+	return { text: parts.join(""), inverse: result.inverse, status: "written", line: result.raw };
 }
 
-/** Case-insensitive field lookup, matching how {@link writeOneField} matches. */
+/** Field lookup, matching how {@link writeOneField} matches: the exact
+ * spelling first, then case-insensitively. */
 function lookupField(fields: Record<string, unknown>, key: string): { found: boolean; value?: unknown } {
+	if (hasOwnKey(fields, key)) return { found: true, value: fields[key] };
 	const target = key.toLowerCase();
 	for (const [k, v] of Object.entries(fields)) {
 		if (k.toLowerCase() === target) return { found: true, value: v };
@@ -710,12 +805,29 @@ function lookupField(fields: Record<string, unknown>, key: string): { found: boo
 	return { found: false };
 }
 
-/** The bracketed field `key`, found through the SAME parser the reader uses.
- * Matching is case-insensitive (people write `Due::` and `due::`). The
- * whole-line form is never a field on a task line — it is the task text. */
-function fieldSpan(line: string, key: string): LineFieldSpan | undefined {
+/** Every bracketed field spelled like `key` in any case, through the SAME
+ * parser the reader uses. The whole-line form is never a field on a task line
+ * — it is the task text. */
+function fieldSpans(line: string, key: string): LineFieldSpan[] {
 	const target = key.toLowerCase();
-	return scanLineFieldSpans(line).find((s) => s.wrapper !== "line" && s.key.toLowerCase() === target);
+	return scanLineFieldSpans(line).filter((s) => s.wrapper !== "line" && s.key.toLowerCase() === target);
+}
+
+/** The bracketed field `key`: the EXACT spelling first — it is the one the
+ * reader shows for `key` — else the one that differs only by case (people
+ * write `Due::` and `due::`). */
+function fieldSpan(line: string, key: string): LineFieldSpan | undefined {
+	const spans = fieldSpans(line, key);
+	return spans.find((s) => s.key === key) ?? spans[0];
+}
+
+/** True when `write` can't tell which field it means: several fields differ
+ * from `key` only by case and none is spelled exactly `key`. A removal is
+ * always ambiguous then, since the reader would fall back to the other. */
+function ambiguousFieldSpans(line: string, write: TaskWrite): boolean {
+	const spans = fieldSpans(line, write.key);
+	if (spans.length < 2) return false;
+	return write.remove === true || !spans.some((s) => s.key === write.key);
 }
 
 function writeOneField(line: string, write: TaskWrite): string {
@@ -768,16 +880,18 @@ function writeOneField(line: string, write: TaskWrite): string {
  */
 function rewriteEmoji(line: string, key: string, value: string): string | null {
 	if (key.toLowerCase() === "priority") {
-		for (const { emoji } of TASK_PRIORITY) {
-			if (!line.includes(emoji)) continue;
-			const next = priorityEmojiFor(value);
-			// A value outside the five Tasks priorities has no emoji to carry it.
-			// Fall through so it lands as `[priority:: …]` — which also WINS over
-			// the stale emoji, because readTaskFields reads inline fields first.
-			if (!next) return null;
-			return line.split(emoji).join(next);
-		}
-		return null;
+		const current = linePriority(line);
+		if (!current) return null;
+		const next = priorityEmojiFor(value);
+		// A value outside the five Tasks priorities has no emoji to carry it.
+		// Fall through so it lands as `[priority:: …]` — which also WINS over
+		// the stale emoji, because readTaskFields reads inline fields first.
+		if (!next) return null;
+		// Every occurrence of that emoji OUTSIDE code, back to front.
+		let out = line;
+		const hits = prioritySpans(line).filter((s) => s.emoji === current.emoji);
+		for (let i = hits.length - 1; i >= 0; i--) out = `${out.slice(0, hits[i].start)}${next}${out.slice(hits[i].end)}`;
+		return out;
 	}
 	// Only ever touch a span that was RECOGNISED as metadata. An emoji followed
 	// by prose isn't one, so the write falls through to the bracketed form
@@ -795,11 +909,9 @@ function rewriteEmoji(line: string, key: string, value: string): string | null {
 /** Delete one emoji occurrence for `key`, or null when there is none. */
 function removeEmoji(line: string, key: string): string | null {
 	if (key.toLowerCase() === "priority") {
-		for (const { emoji } of TASK_PRIORITY) {
-			const at = line.indexOf(emoji);
-			if (at >= 0) return cutSpan(line, at, at + emoji.length);
-		}
-		return null;
+		const current = linePriority(line);
+		const hit = current && prioritySpans(line).find((s) => s.emoji === current.emoji);
+		return hit ? cutSpan(line, hit.start, hit.end) : null;
 	}
 	const span = emojiSpans(line).find((s) => s.key.toLowerCase() === key.toLowerCase());
 	return span ? cutSpan(line, span.start, span.end) : null;

@@ -1,7 +1,6 @@
-import { compileExpression, type EvalScope, type Value } from "../engine/expression";
-import { traverseLink } from "../query/linkIndex";
+import type { EvalScope } from "../engine/expression";
 import type { TaskItem } from "../query/tasks";
-import type { RawNote, Row, ScopeContext } from "./row";
+import { makeResolvingScope, writableFieldKey, type RawNote, type Row, type ScopeContext } from "./row";
 
 /**
  * Task rows — a Row whose unit is one `- [ ]` line rather than a whole note.
@@ -85,31 +84,54 @@ export function makeTaskScope(
 		...taskProps(task),
 		...overlay,
 	};
-	const memo = new Map<string, Value>();
-	const inProgress = new Set<string>();
+	// Same resolution as a note row (own keys only, `note.X` / `formula.X`,
+	// case-insensitive fallback). The task line's fields outrank the host note's
+	// for a bare name; `note.X` always reads the host note itself.
+	// The note's OWN inline fields, not its task lines': `note.status` on one
+	// task must not read every task's `[status:: …]` as a list.
+	return makeResolvingScope(base, [overlay, task.fields, note.frontmatter, note.inline], formulas, ctx, [
+		note.frontmatter,
+		note.noteInline ?? note.inline,
+	]);
+}
 
-	const scope: EvalScope = {
-		get(name: string): unknown {
-			if (name in base) return base[name];
-			if (name in formulas) {
-				if (memo.has(name)) return memo.get(name);
-				if (inProgress.has(name)) return null;
-				inProgress.add(name);
-				let result: Value = null;
-				try {
-					result = compileExpression(formulas[name]).eval(scope);
-				} catch {
-					result = null;
-				}
-				inProgress.delete(name);
-				memo.set(name, result);
-				return result;
-			}
-			if (ctx?.lookup && name.includes(".")) return traverseLink(scope, name, ctx.lookup);
-			return undefined;
-		},
-	};
-	return scope;
+/**
+ * The task-line field a write to `name` should edit on a TASK row, or why it
+ * can't be written there.
+ *
+ *   - A field the line itself carries is writable as-is. The task scope reads
+ *     it before any formula of the same name, so writing it is what the card
+ *     shows.
+ *   - `note.X` names the HOST note's property (that is what the task scope
+ *     reads for it). Writing it onto the task line would give this one task a
+ *     shadowing copy, and writing it to the note would change every task in it,
+ *     so it is refused.
+ *   - Otherwise the note-row rules apply: formulas and computed `file.*` are
+ *     read-only.
+ */
+export function taskWriteKey(
+	name: string,
+	formulas: Record<string, string>,
+	taskFields: Record<string, unknown>
+): { key: string } | { refused: string } {
+	// `note.X` first: the task scope reads it from the host note even when the
+	// line carries a field literally named `note.X`, so writing that field would
+	// not change what the card shows.
+	if (name.startsWith("note.") && name.length > 5) {
+		return {
+			refused: `"${name}" is a property of the note, shared by every task in it. Edit it in the note, not from a task card`,
+		};
+	}
+	// `formula.X` naming a real formula: the scope shows the formula's result
+	// even when the line carries a field literally named `formula.X`, so writing
+	// that field would not change what the card shows.
+	if (formulaNamespaceHit(name, formulas)) {
+		return { refused: `"${name}" is a formula or computed field, so there is no property to write` };
+	}
+	if (Object.prototype.hasOwnProperty.call(taskFields, name)) return { key: name };
+	const key = writableFieldKey(name, formulas);
+	if (key === null) return { refused: `"${name}" is a formula or computed field, so there is no property to write` };
+	return { key };
 }
 
 export function makeTaskRow(
@@ -155,4 +177,33 @@ export function buildTaskRows(
 		}
 	}
 	return rows;
+}
+
+/**
+ * True when `field` can't be written from a card for this row: a computed
+ * `file.*` accessor or a base formula. On a TASK row (pass its line's fields)
+ * the rule is {@link taskWriteKey}'s: a field the line itself carries is
+ * writable even when a formula shares its name, because that is what the
+ * task scope reads. (`note.X` on a task row is refused at write time with
+ * its own reason; it isn't "computed".) On a note row it is
+ * `writableFieldKey` against the note's frontmatter.
+ */
+/** True when `name` is `formula.X` and X is one of the base's formulas. */
+function formulaNamespaceHit(name: string, formulas: Record<string, string>): boolean {
+	return name.startsWith("formula.") && Object.prototype.hasOwnProperty.call(formulas, name.slice(8));
+}
+
+export function fieldIsComputed(
+	field: string,
+	formulas: Record<string, string>,
+	frontmatter?: Record<string, unknown>,
+	taskFields?: Record<string, unknown>
+): boolean {
+	if (taskFields !== undefined) {
+		if (formulaNamespaceHit(field, formulas)) return true;
+		if (Object.prototype.hasOwnProperty.call(taskFields, field)) return false;
+		if (field.startsWith("note.") && field.length > 5) return false;
+		return writableFieldKey(field, formulas) === null;
+	}
+	return writableFieldKey(field, formulas, frontmatter) === null;
 }

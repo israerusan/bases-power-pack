@@ -172,23 +172,7 @@ export function buildForest(inputs: HierInput[], knownPaths: Set<string> = new S
 	const byId = new Map<string, HierNode>();
 	for (const input of inputs) byId.set(input.id, makeNode(input));
 
-	// Flag cycles first: walk each node's parent chain within the visible set; a
-	// repeat means this node sits on a cycle. Such nodes are quarantined as roots.
-	const cyclic = new Set<string>();
-	for (const input of inputs) {
-		const seen = new Set<string>();
-		let cur: string | null = input.id;
-		while (cur !== null) {
-			if (seen.has(cur)) {
-				cyclic.add(input.id);
-				break;
-			}
-			seen.add(cur);
-			const node = byId.get(cur);
-			const p: string | null = node ? node.parentRef : null;
-			cur = p !== null && byId.has(p) ? p : null;
-		}
-	}
+	const cyclic = findCycleMembers(byId);
 
 	const roots: HierNode[] = [];
 	const ghosts = new Map<string, HierNode>();
@@ -228,34 +212,82 @@ export function buildForest(inputs: HierInput[], knownPaths: Set<string> = new S
 	return { roots, byId };
 }
 
-/** Post-order roll-up of branch metrics; leaves (non-ghost, no children) count. */
-function computeMetrics(node: HierNode): BranchMetrics {
-	if (node.children.length === 0) {
-		const isLeafTask = !node.ghost;
+/**
+ * The nodes that sit ON a parent cycle — not those that merely lead into one.
+ * The parent links form a functional graph (each node has at most one parent),
+ * so one linear pass finds every cycle: walk up from each unvisited node until
+ * reaching a node already settled (no new cycle) or one on the current walk (a
+ * cycle: exactly the nodes from that point on). Every node is walked once, so
+ * a long valid chain is O(n) instead of O(n²), and nothing recurses.
+ *
+ * `A → B → C → B`: B and C are the cycle; A is its descendant and still nests
+ * under B (it used to be flagged and pulled out as a cycle root of its own).
+ */
+function findCycleMembers(byId: Map<string, HierNode>): Set<string> {
+	const cyclic = new Set<string>();
+	const settled = new Set<string>();
+	for (const start of byId.keys()) {
+		if (settled.has(start)) continue;
+		const path: string[] = [];
+		const onPath = new Map<string, number>();
+		let cur: string | null = start;
+		while (cur !== null && !settled.has(cur)) {
+			const at = onPath.get(cur);
+			if (at !== undefined) {
+				for (let i = at; i < path.length; i++) cyclic.add(path[i]);
+				break;
+			}
+			onPath.set(cur, path.length);
+			path.push(cur);
+			const p: string | null = byId.get(cur)?.parentRef ?? null;
+			cur = p !== null && byId.has(p) ? p : null;
+		}
+		for (const id of path) settled.add(id);
+	}
+	return cyclic;
+}
+
+/** Post-order roll-up of branch metrics; leaves (non-ghost, no children) count.
+ * Iterative (an explicit stack), so a chain thousands of notes deep can't
+ * overflow the call stack. */
+function computeMetrics(root: HierNode): BranchMetrics {
+	const stack: Array<{ node: HierNode; expanded: boolean }> = [{ node: root, expanded: false }];
+	while (stack.length > 0) {
+		const top = stack[stack.length - 1];
+		const node = top.node;
+		if (!top.expanded && node.children.length > 0) {
+			top.expanded = true;
+			for (const child of node.children) stack.push({ node: child, expanded: false });
+			continue;
+		}
+		stack.pop();
+		if (node.children.length === 0) {
+			const isLeafTask = !node.ghost;
+			node.metrics = {
+				descendantCount: 0,
+				leafTotal: isLeafTask ? 1 : 0,
+				leafDone: isLeafTask && node.done ? 1 : 0,
+				progress: isLeafTask ? (node.done ? 100 : 0) : null,
+			};
+			continue;
+		}
+		let descendantCount = 0;
+		let leafTotal = 0;
+		let leafDone = 0;
+		for (const child of node.children) {
+			const m = child.metrics;
+			descendantCount += (child.ghost ? 0 : 1) + m.descendantCount;
+			leafTotal += m.leafTotal;
+			leafDone += m.leafDone;
+		}
 		node.metrics = {
-			descendantCount: 0,
-			leafTotal: isLeafTask ? 1 : 0,
-			leafDone: isLeafTask && node.done ? 1 : 0,
-			progress: isLeafTask ? (node.done ? 100 : 0) : null,
+			descendantCount,
+			leafTotal,
+			leafDone,
+			progress: leafTotal > 0 ? Math.round((leafDone / leafTotal) * 100) : null,
 		};
-		return node.metrics;
 	}
-	let descendantCount = 0;
-	let leafTotal = 0;
-	let leafDone = 0;
-	for (const child of node.children) {
-		const m = computeMetrics(child);
-		descendantCount += (child.ghost ? 0 : 1) + m.descendantCount;
-		leafTotal += m.leafTotal;
-		leafDone += m.leafDone;
-	}
-	node.metrics = {
-		descendantCount,
-		leafTotal,
-		leafDone,
-		progress: leafTotal > 0 ? Math.round((leafDone / leafTotal) * 100) : null,
-	};
-	return node.metrics;
+	return root.metrics;
 }
 
 /**

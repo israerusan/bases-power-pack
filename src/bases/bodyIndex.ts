@@ -22,6 +22,9 @@ export interface BodyEntry {
 	mtime: number;
 	size: number;
 	inline: Record<string, unknown>;
+	/** The inline fields of the note's NON-task lines: what a frontmatter write
+	 * of the same name would shadow (see `parseInlineFields`' skipTaskLines). */
+	noteInline: Record<string, unknown>;
 	tasks: TaskItem[];
 }
 
@@ -35,6 +38,8 @@ export class BodyIndex {
 	private version = 0;
 	/** Paths explicitly invalidated since the last build. */
 	private dirty = new Set<string>();
+	/** Paths whose last read failed → the error message. */
+	private failures = new Map<string, string>();
 
 	constructor(private readonly app: App) {}
 
@@ -57,6 +62,7 @@ export class BodyIndex {
 	/** Forget everything (feature turned off, or a vault-wide change). */
 	clear(): void {
 		this.dirty.clear();
+		this.failures.clear();
 		if (this.entries.size === 0) return;
 		this.entries.clear();
 		this.version++;
@@ -106,6 +112,16 @@ export class BodyIndex {
 			// Invalidated again while that read was in flight — drop what we just
 			// built rather than caching content that is already out of date.
 			if (this.dirty.has(file.path)) continue;
+			if (entry === null) {
+				// The read failed. Caching it as an EMPTY entry stamped with the
+				// current stat would make every later build skip the file, hiding its
+				// fields and tasks until it happened to change. Leave it uncached so
+				// the next build retries it, and drop any older entry, which no longer
+				// matches the file.
+				if (this.entries.delete(file.path)) changed = true;
+				continue;
+			}
+			this.failures.delete(file.path);
 			this.entries.set(file.path, entry);
 			changed = true;
 			if (++sinceYield >= BATCH_SIZE) {
@@ -114,6 +130,9 @@ export class BodyIndex {
 			}
 		}
 
+		for (const path of [...this.failures.keys()]) {
+			if (!live.has(path)) this.failures.delete(path);
+		}
 		for (const path of [...this.entries.keys()]) {
 			if (!live.has(path)) {
 				this.entries.delete(path);
@@ -124,25 +143,34 @@ export class BodyIndex {
 		return changed;
 	}
 
-	private async read(file: TFile): Promise<BodyEntry> {
+	/** Paths whose last read failed, with the error, so a caller can say why a
+	 * note's inline fields or tasks are missing. Cleared by a successful read. */
+	getReadFailures(): ReadonlyMap<string, string> {
+		return this.failures;
+	}
+
+	/** The parsed entry, or null when the read failed (see build()). */
+	private async read(file: TFile): Promise<BodyEntry | null> {
 		// Stamp with the stat as it was BEFORE the read. `TFile.stat` is mutable
 		// and the read is async, so taking it afterwards could brand old content
 		// with the new file's mtime — and every later pass would then accept the
 		// stale entry as current.
 		const mtime = file.stat.mtime;
 		const size = file.stat.size;
-		let text = "";
+		let text: string;
 		try {
 			text = await this.app.vault.cachedRead(file);
-		} catch {
-			// A file that vanished mid-walk, or an unreadable one: index it as empty
-			// rather than aborting the whole build.
-			text = "";
+		} catch (err) {
+			// A file that vanished mid-walk, or an unreadable one: skip it rather
+			// than aborting the whole build, and remember why.
+			this.failures.set(file.path, err instanceof Error ? err.message : String(err));
+			return null;
 		}
 		return {
 			mtime,
 			size,
 			inline: parseInlineFields(text),
+			noteInline: parseInlineFields(text, { skipTaskLines: true }),
 			tasks: parseTasks(text, file.path, file.basename),
 		};
 	}

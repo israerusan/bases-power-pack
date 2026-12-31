@@ -1,4 +1,5 @@
 import type { FilterNode } from "../query/filter";
+import { expressionError } from "../engine/expression";
 
 /**
  * A parsed Obsidian `.base` file. Bases stores YAML with (optionally) a root
@@ -72,4 +73,37 @@ export function normalizeBaseDefinition(raw: unknown): BaseDefinition {
 	}
 
 	return def;
+}
+
+/**
+ * Every condition string in a filter tree that will not compile, with the
+ * parse error. A broken condition evaluates to false for every row, so a typo
+ * in a filter (`status = "done"` with a single `=`) silently empties the view;
+ * the view layer uses this to say so instead.
+ */
+export function collectExpressionErrors(node: FilterNode): Array<{ source: string; error: string }> {
+	const out: Array<{ source: string; error: string }> = [];
+	const seen = new Set<string>();
+	const walk = (n: unknown, depth: number): void => {
+		if (n === null || n === undefined || depth > 64) return;
+		if (typeof n === "string") {
+			if (seen.has(n)) return;
+			seen.add(n);
+			const error = expressionError(n);
+			if (error !== null) out.push({ source: n, error });
+			return;
+		}
+		if (Array.isArray(n)) {
+			for (const child of n) walk(child, depth + 1);
+			return;
+		}
+		if (typeof n === "object") {
+			const o = n as Record<string, unknown>;
+			if (Array.isArray(o.and)) walk(o.and, depth + 1);
+			if (Array.isArray(o.or)) walk(o.or, depth + 1);
+			if ("not" in o) walk(o.not, depth + 1);
+		}
+	};
+	walk(node, 0);
+	return out;
 }

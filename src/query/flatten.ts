@@ -13,7 +13,8 @@
  */
 
 import { evaluateSafe, type EvalScope, type Value } from "../engine/expression";
-import type { Row } from "../model/row";
+import { writableFieldKey, type Row } from "../model/row";
+import type { TaskItem } from "./tasks";
 
 /** Strip a flatten suffix from a row id, yielding the id writes should use. */
 export function sourceRowId(id: string): string {
@@ -133,9 +134,13 @@ function isEmptyValue(v: Value): boolean {
 export function listElementWrite<W extends { key: string; value?: unknown; remove?: boolean }>(
 	source: unknown,
 	element: unknown,
-	write: W
+	write: W,
+	/** The row was flattened from a LIST. If the live value is no longer one
+	 * (someone replaced `[Ana, Bob]` with `Dana`), the row is stale and the
+	 * write is refused rather than replacing the newer value. */
+	fromList = false
 ): W | null {
-	if (!Array.isArray(source)) return write;
+	if (!Array.isArray(source)) return fromList ? null : write;
 	// An element that is itself a list didn't come from a flatten; leave it be.
 	if (Array.isArray(element)) return write;
 	const same = (a: unknown, b: unknown): boolean => elementKey(a) === elementKey(b);
@@ -159,14 +164,111 @@ function elementKey(v: unknown): string {
 	return JSON.stringify(v) ?? "";
 }
 
+/**
+ * Whether two property values are the same for writeback purposes: deep on
+ * arrays and plain objects, and TYPE-SENSITIVE on scalars — `5` is not `"5"`
+ * and `true` is not `"true"`. YAML keeps those apart (`5` and `"5"` read back
+ * as different types), so a user who changed one into the other made a real
+ * edit: undo must refuse to overwrite it, and a type-changing write is a real
+ * change, not a no-op. The one cross-type match is a Date against the ISO
+ * date/date-time string it stands for, the only conversion a frontmatter
+ * round-trip makes. Used by the undo compare-and-swap and the no-op check.
+ */
+export function sameFieldValue(a: unknown, b: unknown): boolean {
+	if (a === b) return true;
+	if (a instanceof Date || b instanceof Date) {
+		if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
+		const date = (a instanceof Date ? a : b) as Date;
+		const other = a instanceof Date ? b : a;
+		return typeof other === "string" && dateMatchesIso(date, other);
+	}
+	if (Array.isArray(a) || Array.isArray(b)) {
+		if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+		return a.every((v, i) => sameFieldValue(v, b[i]));
+	}
+	const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object";
+	if (isObj(a) || isObj(b)) {
+		if (!isObj(a) || !isObj(b)) return false;
+		const ka = Object.keys(a);
+		const kb = Object.keys(b);
+		return ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && sameFieldValue(a[k], b[k]));
+	}
+	// Distinct primitives (a === b already failed): different values, or the
+	// same text in different types.
+	return false;
+}
+
+/** A Date and an ISO `YYYY-MM-DD` / `YYYY-MM-DDTHH:MM[:SS[.mmm]][zone]` string
+ * for the same instant. A string without a zone is UTC, as YAML reads it. */
+function dateMatchesIso(date: Date, s: string): boolean {
+	const t = date.getTime();
+	if (Number.isNaN(t)) return false;
+	const iso = s.trim();
+	if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return date.toISOString() === `${iso}T00:00:00.000Z`;
+	if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/i.test(iso)) return false;
+	const zoned = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(iso) ? iso : `${iso}Z`;
+	return Date.parse(zoned.replace(" ", "T")) === t;
+}
+
+/** Case-insensitive own-property read: the exact key first, else the single
+ * key that differs only by case. `found` is false when there is none (or
+ * several, which is ambiguous). */
+export function lookupFieldCI(obj: Record<string, unknown> | undefined, key: string): { found: boolean; value: unknown } {
+	if (!obj) return { found: false, value: undefined };
+	if (Object.prototype.hasOwnProperty.call(obj, key)) return { found: true, value: obj[key] };
+	const lower = key.toLowerCase();
+	const hits = Object.keys(obj).filter((k) => k.toLowerCase() === lower);
+	return hits.length === 1 ? { found: true, value: obj[hits[0]] } : { found: false, value: undefined };
+}
+
+/** The task a task row was built from, when the note carries its task list. */
+export function taskItemOf(row: Row): TaskItem | undefined {
+	const tasks = row.note.tasks;
+	if (!tasks || tasks.length === 0) return undefined;
+	const id = sourceRowId(row.id);
+	return tasks.find((t) => t.id === id);
+}
+
+/** The stored (pre-FLATTEN) value of `key` for a row: a task's own field,
+ * else the note's frontmatter, else its inline fields. */
+function storedValue(row: Row, key: string): unknown {
+	const task = taskItemOf(row);
+	if (task) {
+		const own = lookupFieldCI(task.fields, key);
+		if (own.found) return own.value;
+	}
+	const fm = lookupFieldCI(row.note.frontmatter, key);
+	if (fm.found) return fm.value;
+	return lookupFieldCI(row.note.inline, key).value;
+}
+
+/**
+ * Why a FLATTEN element write on a TASK row must be refused, or null. A task
+ * that inherits a list from its note (`assignees: [Ana, Bob]` in the
+ * frontmatter) gets one row per element; writing the dragged value onto the
+ * task line would give the task its own single value, and the other copies
+ * would silently vanish from the board.
+ */
+export function inheritedListRefusal(row: Row, writes: readonly ElementWrite[]): string | null {
+	const task = taskItemOf(row);
+	if (!task) return null;
+	for (const w of writes) {
+		if (!w.listElement?.fromList) continue;
+		if (lookupFieldCI(task.fields, w.key).found) continue;
+		return `"${w.key}" is a list set on the note "${row.note.name}", not on this task. Edit it in the note`;
+	}
+	return null;
+}
+
 /** A field write that may carry a FLATTEN element marker. */
 export interface ElementWrite {
 	key: string;
 	value?: unknown;
 	remove?: boolean;
 	/** Edit ONE element of the list at `key`, resolved against the live value
-	 * when the write lands. Set by {@link flattenElementWrites}. */
-	listElement?: { value: unknown };
+	 * when the write lands. Set by {@link flattenElementWrites}. `fromList` is
+	 * true when the row was flattened from a list (see {@link listElementWrite}). */
+	listElement?: { value: unknown; fromList?: boolean };
 }
 
 /**
@@ -183,24 +285,37 @@ export function flattenElementWrites<W extends ElementWrite>(row: Row, writes: W
 	const flat = row.flatten;
 	if (!flat) return writes;
 	const out: W[] = [];
+	// Compared as the properties they land on, not as spellings: a board grouped
+	// by `assignees` over FLATTEN `note.assignees` writes the same list, and an
+	// unmarked write would replace the whole list with one value.
+	const fm = row.note.frontmatter;
+	const bindingKey = writableFieldKey(flat.binding, {}, fm);
 	for (const write of writes) {
-		if (write.key !== flat.binding) {
+		if (write.key !== flat.binding && (bindingKey === null || writableFieldKey(write.key, {}, fm) !== bindingKey)) {
 			out.push(write);
 			continue;
 		}
 		if (flat.binding !== flat.expression) return null;
-		// A dotted binding names a link traversal or nested value, unless the note
+		// The property the write really lands on: `note.assignees` (Obsidian's
+		// .base spelling) is the property `assignees`. Resolved FIRST, so the
+		// dotted-binding guard below judges the real key, not the namespace.
+		const source = writableFieldKey(flat.binding, {}, row.note.frontmatter);
+		if (source === null) return null;
+		// A dotted key names a link traversal or nested value, unless the note
 		// really has a flat key spelled that way.
-		if (flat.binding.includes(".") && !Object.prototype.hasOwnProperty.call(row.note.frontmatter, flat.binding)) return null;
-		out.push({ ...write, listElement: { value: row.scope.get(flat.binding) } });
+		if (source.includes(".") && !Object.prototype.hasOwnProperty.call(row.note.frontmatter, source)) return null;
+		const listElement: { value: unknown; fromList?: boolean } = { value: row.scope.get(flat.binding) };
+		if (Array.isArray(storedValue(row, source))) listElement.fromList = true;
+		out.push({ ...write, listElement });
 	}
 	return out;
 }
 
 /** Resolve a marked write against the property's current value; unmarked
- * writes pass through. Null means the element has left the list. */
+ * writes pass through. Null means the element has left the list, or the list
+ * has been replaced by a single value. */
 export function resolveListElement<W extends ElementWrite>(current: unknown, write: W): W | null {
 	if (!write.listElement) return write;
 	const { listElement, ...plain } = write;
-	return listElementWrite(current, listElement.value, plain as W);
+	return listElementWrite(current, listElement.value, plain as W, listElement.fromList === true);
 }

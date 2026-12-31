@@ -72,7 +72,7 @@ export class CalendarView extends PowerPackView {
 			return;
 		}
 
-		const resolved = await this.plugin.getResolvedView();
+		const resolved = await this.resolveView();
 		if (this.isStale(token)) return;
 
 		this.captureSearchState();
@@ -434,6 +434,7 @@ export class CalendarView extends PowerPackView {
 		const original: unknown = row.scope.get(dateProp);
 		await writeRowFields(this.plugin, row, [{ key: dateProp, value: rescheduleDateValue(original, targetKey) }], {
 			label: `Reschedule to ${targetKey}`,
+			formulas: this.viewFormulas,
 		});
 		await this.render();
 	}

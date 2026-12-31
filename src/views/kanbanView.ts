@@ -125,7 +125,7 @@ export class KanbanView extends PowerPackView {
 
 	async render(): Promise<void> {
 		const token = ++this.renderToken;
-		const resolved = await this.plugin.getResolvedView();
+		const resolved = await this.resolveView();
 		if (this.isStale(token)) return;
 
 		const groupBy = this.plugin.settings.kanbanGroupBy || "status";
@@ -177,8 +177,9 @@ export class KanbanView extends PowerPackView {
 		this.board.render(input);
 	}
 
-	/** Group-by options come from the cached whole-vault frontmatter key set (not a
-	 * per-render scan of the resolved rows). O(1) per render, and — because it isn't
+	/** Group-by options come from the whole-vault frontmatter key set (not a per-render
+	 * scan of the resolved rows). The plugin memoizes it on the note snapshot, so it is
+	 * rebuilt once per vault change rather than on every render; and — because it isn't
 	 * limited to currently-shown rows — the picker still offers every real property on an
 	 * empty or heavily-filtered board, so a user is never stranded without a way to switch. */
 	private collectGroupByOptions(current: string): string[] {

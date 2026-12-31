@@ -1,6 +1,8 @@
 import { App, Menu, Notice, TFile, normalizePath } from "obsidian";
 import type BasesPowerPackPlugin from "../main";
-import { COMPUTED_FILE_PROPS, type Row } from "../model/row";
+import type { Row } from "../model/row";
+import { fieldIsComputed } from "../model/taskRow";
+import { taskItemOf } from "../query/flatten";
 import { parseImageRef } from "../query/gallery";
 import { coerceFieldInput, formatFieldForEdit } from "../query/inlineEdit";
 import { resolveRowColor } from "../query/colorRules";
@@ -52,7 +54,27 @@ export function coverImageSrc(env: RowActionEnv, row: Row, prop: string): string
 	return file ? env.app.vault.getResourcePath(file) : null;
 }
 
-export function editFieldViaModal(env: RowActionEnv, row: Row, field: string, after: () => void): void {
+/** True when `field` can't be written from a card: a computed `file.*` accessor
+ * or a base formula (bare or Obsidian's `formula.X`). A literal written to a formula's name lands in the note's
+ * frontmatter, which outranks the formula, killing it for that note for good. */
+export function isComputedField(field: string, formulas: Record<string, string>, row?: Row): boolean {
+	// A task row is judged by its own line (see fieldIsComputed), a note row by
+	// its frontmatter.
+	return fieldIsComputed(field, formulas, row?.note.frontmatter, row ? taskItemOf(row)?.fields : undefined);
+}
+
+export function editFieldViaModal(
+	env: RowActionEnv,
+	row: Row,
+	field: string,
+	after: () => void,
+	/** The formulas of the view the row came from (not a global "last base"). */
+	formulas: Record<string, string>
+): void {
+	if (isComputedField(field, formulas, row)) {
+		new Notice(`"${field}" is a computed/formula field — edit it at its source, not from a card.`);
+		return;
+	}
 	// Read through the SCOPE, not the note's frontmatter: a task row's value lives
 	// on its checkbox line and an inline field lives in the body — neither is in
 	// `note.frontmatter`, and seeding the prompt blank would silently wipe them.
@@ -63,7 +85,7 @@ export function editFieldViaModal(env: RowActionEnv, row: Row, field: string, af
 		placeholder: field,
 		onSubmit: (v) => {
 			const { value, remove } = coerceFieldInput(field, v, previous);
-			void writeRowFields(env.plugin, row, [{ key: field, value, remove }], { label: `Edit "${field}"` }).then(after);
+			void writeRowFields(env.plugin, row, [{ key: field, value, remove }], { label: `Edit "${field}"`, formulas }).then(after);
 		},
 	}).open();
 }
@@ -119,20 +141,23 @@ export function addCommonRowMenuItems(
 	menu: Menu,
 	row: Row,
 	fields: string[],
-	after: () => void
+	after: () => void,
+	/** The formulas of the view the row came from (not a global "last base"). */
+	formulas: Record<string, string>
 ): void {
 	menu.addItem((i) => i.setTitle("Open").setIcon("file").onClick(() => openRow(env, row)));
 	menu.addItem((i) =>
 		i.setTitle("Open to the right").setIcon("separator-vertical").onClick(() => openRowToRight(env, row))
 	);
-	// Computed file.* accessors have no property to write (an edit would add a bogus
-	// `file.tags` frontmatter key), so they get no edit item.
-	const editable = fields.filter((field) => !COMPUTED_FILE_PROPS.has(field));
+	// Computed file.* accessors and base formulas have no property to write (an edit
+	// would add a bogus `file.tags` key, or a literal that shadows the formula), so
+	// they get no edit item.
+	const editable = fields.filter((field) => !isComputedField(field, formulas, row));
 	if (editable.length > 0) {
 		menu.addSeparator();
 		for (const field of editable) {
 			menu.addItem((i) =>
-				i.setTitle(`Edit ${field}…`).setIcon("pencil").onClick(() => editFieldViaModal(env, row, field, after))
+				i.setTitle(`Edit ${field}…`).setIcon("pencil").onClick(() => editFieldViaModal(env, row, field, after, formulas))
 			);
 		}
 	}

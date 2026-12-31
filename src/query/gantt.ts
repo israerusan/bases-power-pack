@@ -34,7 +34,15 @@ export function toDayNumber(value: string | null | undefined): number | null {
 	const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
 	let ms: number;
 	if (m) {
-		ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+		const y = Number(m[1]);
+		const mo = Number(m[2]) - 1;
+		const day = Number(m[3]);
+		ms = Date.UTC(y, mo, day);
+		// Date.UTC rolls an impossible date over (`2026-02-31` → March 3rd), which
+		// put the bar on the wrong day and let a drag write that day back. Reject
+		// it, as toIsoDateKey does for the calendar.
+		const d = new Date(ms);
+		if (d.getUTCFullYear() !== y || d.getUTCMonth() !== mo || d.getUTCDate() !== day) return null;
 	} else {
 		const d = new Date(String(value));
 		if (Number.isNaN(d.getTime())) return null;

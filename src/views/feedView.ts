@@ -57,7 +57,7 @@ export class FeedView extends PowerPackView {
 			return;
 		}
 
-		const resolved = await this.plugin.getResolvedView();
+		const resolved = await this.resolveView();
 		if (this.isStale(token)) return;
 
 		this.captureSearchState();

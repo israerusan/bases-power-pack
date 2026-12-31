@@ -97,8 +97,11 @@ function clauseAt(src: string, i: number, lowerStyle = false): string | null {
 		if (after !== undefined && /[\w.$]/.test(after)) continue;
 		// A keyword used as an OPERAND is an identifier, not a clause:
 		// `WHERE SORT = "manual"` must stay one WHERE clause. Capitalisation
-		// alone can't tell them apart — what follows can.
-		if (/^\s*(?:[=!<>]|\)|,|\|\||&&)/.test(src.slice(i + kw.length))) continue;
+		// alone can't tell them apart — what follows can. A comparison operator,
+		// but NOT a bare `!`: `WHERE !completed` is a clause whose condition
+		// starts with a negation, and treating that WHERE as an operand folded the
+		// whole condition into the previous clause, where it vanished unreported.
+		if (/^\s*(?:[=<>]|!=|\)|,|\|\||&&)/.test(src.slice(i + kw.length))) continue;
 		if (src.startsWith(kw, i) || atLineStart(src, i)) return kw;
 		// A query that itself opens with a lower-case `list` / `table` / … writes all
 		// its keywords that way (Dataview keywords are case-insensitive), so
@@ -214,6 +217,51 @@ const FUNCTION_ALIASES: Record<string, string> = {
  * one says so instead of silently changing what the filter matches. */
 const APPROXIMATE_ALIASES = new Set(["econtains", "containsword"]);
 
+/** A bare identifier: not a member (`x.status`), not dotted (`status.x`), not
+ * a call (`list(…)`). */
+const TASK_FIELD_RE = /(?<![\w.$])([A-Za-z][A-Za-z]*)(?![\w$.]|\s*\()/g;
+
+/**
+ * Dataview's implicit task fields → the task-row identifiers with the SAME
+ * meaning (see `model/taskRow.ts`). A converted `TASK WHERE completed` used to
+ * keep the name `completed`, which a task row doesn't have: the filter read
+ * undefined for every task and the view came up empty with no error.
+ * Metadata fields (`due`, `start`, `scheduled`, `completion`, `created`) are
+ * the same name on both sides and need no rewrite.
+ */
+const DATAVIEW_TASK_FIELDS: Record<string, string> = {
+	completed: "task.done",
+	checked: "task.checked",
+	status: "task.status",
+	text: "task.text",
+	line: "task.line",
+	parent: "task.parent",
+	tags: "task.tags",
+	path: "file.path",
+};
+
+/** Dataview task fields with no task-row equivalent: a clause using one is
+ * dropped and reported rather than converted into an always-false filter.
+ * Lower-cased: matched case-insensitively, like Dataview. */
+const UNSUPPORTED_TASK_FIELDS: ReadonlySet<string> = new Set([
+	"fullycompleted",
+	"children",
+	"subtasks",
+	"visual",
+	"annotated",
+	"blockid",
+	"linecount",
+	"outlinks",
+	"link",
+	"section",
+	"header",
+	"position",
+	"symbol",
+	"real",
+	"task",
+	"list",
+]);
+
 export interface TranslatedExpression {
 	expr: string;
 	warnings: string[];
@@ -251,7 +299,7 @@ function mapOutsideStrings(src: string, fn: (chunk: string) => string): string {
  * are small but fatal if ignored: DQL uses `=` for equality and the words
  * `and` / `or` / `not`, and `this.` to reach the current file.
  */
-export function translateExpression(src: string): TranslatedExpression {
+export function translateExpression(src: string, opts: { task?: boolean } = {}): TranslatedExpression {
 	const warnings: string[] = [];
 	const unsupported: string[] = [];
 
@@ -259,8 +307,24 @@ export function translateExpression(src: string): TranslatedExpression {
 	// keeps its value byte-for-byte.
 	let usedNow = false;
 	const approximated = new Set<string>();
+	const renamedTaskFields = new Set<string>();
 	const out = mapOutsideStrings(src, (chunk) => {
 		let c = chunk;
+		// TASK queries: Dataview's implicit task fields have different names on
+		// our task rows. Rewrite the ones with an exact equivalent; the ones with
+		// none are reported below so the clause is dropped, not left to read
+		// undefined and empty the board.
+		if (opts.task) {
+			// Dataview field names are case-insensitive (`WHERE Completed` is
+			// `completed`), so the lookup is too.
+			c = c.replace(TASK_FIELD_RE, (match, name: string) => {
+				const lower = name.toLowerCase();
+				if (!Object.prototype.hasOwnProperty.call(DATAVIEW_TASK_FIELDS, lower)) return match;
+				const mapped = DATAVIEW_TASK_FIELDS[lower];
+				renamedTaskFields.add(`${name} → ${mapped}`);
+				return mapped;
+			});
+		}
 		// Keyword operators.
 		c = c.replace(/\band\b/gi, "&&").replace(/\bor\b/gi, "||").replace(/\bnot\b/gi, "!");
 		// Lone `=` becomes `==` (leave ==, !=, <=, >= alone).
@@ -299,6 +363,16 @@ export function translateExpression(src: string): TranslatedExpression {
 	while ((m = callRe.exec(code)) !== null) {
 		const name = m[1].toLowerCase();
 		if (!KNOWN_FUNCTIONS.has(name)) unsupported.push(`${m[1]}()`);
+	}
+	if (opts.task) {
+		TASK_FIELD_RE.lastIndex = 0;
+		let f: RegExpExecArray | null;
+		while ((f = TASK_FIELD_RE.exec(code)) !== null) {
+			if (UNSUPPORTED_TASK_FIELDS.has(f[1].toLowerCase())) unsupported.push(`the task field \`${f[1]}\``);
+		}
+		if (renamedTaskFields.size > 0) {
+			warnings.push(`TASK fields renamed for task rows: ${[...renamedTaskFields].join(", ")}.`);
+		}
 	}
 	// `this.` is the file HOSTING the query, which a base has no notion of.
 	// Stripping it silently turned the clause into a test on each row itself.
@@ -638,6 +712,7 @@ export function convertDql(source: string): DqlConversion {
 	const warnings: string[] = [];
 	const errors: string[] = [...parseErrors];
 	const conditions: string[] = [];
+	const taskOpts = { task: query.kind === "task" };
 
 	// FROM
 	if (query.from.trim().length > 0) {
@@ -649,7 +724,7 @@ export function convertDql(source: string): DqlConversion {
 
 	// WHERE
 	for (const clause of query.where) {
-		const t = translateExpression(clause);
+		const t = translateExpression(clause, taskOpts);
 		warnings.push(...t.warnings);
 		if (t.unsupported.length > 0) {
 			errors.push(
@@ -671,7 +746,7 @@ export function convertDql(source: string): DqlConversion {
 	const order: string[] = [];
 	const taken = new Set<string>();
 	for (const col of query.columns) {
-		const t = translateExpression(col.expr);
+		const t = translateExpression(col.expr, taskOpts);
 		warnings.push(...t.warnings);
 		if (t.unsupported.length > 0) {
 			warnings.push(`Column \`${truncate(col.expr)}\` uses ${t.unsupported.join(", ")} and was skipped.`);
@@ -699,7 +774,7 @@ export function convertDql(source: string): DqlConversion {
 
 	// FLATTEN
 	if (query.flatten) {
-		const t = translateExpression(query.flatten.expr);
+		const t = translateExpression(query.flatten.expr, taskOpts);
 		if (t.unsupported.length > 0) {
 			errors.push(`FLATTEN \`${truncate(query.flatten.expr)}\` was dropped — no equivalent for ${t.unsupported.join(", ")}.`);
 			query.flatten = null;
@@ -712,7 +787,7 @@ export function convertDql(source: string): DqlConversion {
 	const suggestedSettings: Record<string, string> = {};
 	let groupExpr: string | null = null;
 	if (query.groupBy) {
-		const t = translateExpression(query.groupBy);
+		const t = translateExpression(query.groupBy, taskOpts);
 		if (t.unsupported.length > 0) {
 			warnings.push(`GROUP BY \`${truncate(query.groupBy)}\` uses ${t.unsupported.join(", ")} and was skipped.`);
 		} else {

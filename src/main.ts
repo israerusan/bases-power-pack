@@ -26,7 +26,8 @@ import { DashboardView, VIEW_TYPE_DASHBOARD } from "./views/dashboardView";
 import { GalleryView, VIEW_TYPE_GALLERY } from "./views/galleryView";
 import { FeedView, VIEW_TYPE_FEED } from "./views/feedView";
 import { buildRawNote, buildRawNotes, resolveViewRows, writeRowProperties, type ResolvedView } from "./views/viewData";
-import { UndoManager } from "./query/undo";
+import { UndoManager, type UndoBatch, type UndoEntry } from "./query/undo";
+import { MutationQueue, type MutationToken } from "./query/mutationQueue";
 import { KANBAN_SORTS } from "./query/kanban";
 import { sanitizeWipLimit } from "./query/wip";
 import { resolveParentRef } from "./query/hierarchy";
@@ -38,6 +39,7 @@ import type { RawNote } from "./model/row";
 import { BodyIndex } from "./bases/bodyIndex";
 import { buildLinkGraph, type LinkGraph } from "./query/linkIndex";
 import { DqlConvertModal } from "./views/dqlModal";
+import { SerialWriter, loadSettingsFile } from "./settingsStore";
 
 const PREMIUM_VIEW_TYPES = [
 	VIEW_TYPE_CALENDAR,
@@ -95,6 +97,10 @@ export default class BasesPowerPackPlugin extends Plugin {
 	licenseError = "";
 	/** In-memory undo stack for the frontmatter writes every view makes. */
 	readonly undo = new UndoManager();
+	/** Every note mutation and every undo runs through this, one at a time, so
+	 * a later edit's undo entry can never be pushed beneath an in-flight batch
+	 * (see query/mutationQueue.ts). */
+	private readonly mutations = new MutationQueue();
 	/** Note-body cache behind inline fields and task rows. Built lazily, and
 	 * only when a setting that needs the note text is on. */
 	bodyIndex!: BodyIndex;
@@ -110,6 +116,9 @@ export default class BasesPowerPackPlugin extends Plugin {
 	/** Memoized resolved view (rows + parsed base) so a re-render doesn't re-read the
 	 * .base file and rebuild every Row when nothing changed. */
 	private resolvedCache: { key: string; view: ResolvedView } | null = null;
+	/** getFrontmatterKeys, memoized on the snapshot array it was computed from
+	 * (any note change replaces that array). */
+	private frontmatterKeysCache: { source: RawNote[]; keys: string[] } | null = null;
 	/** Bumped only by changes that can actually move the LINK graph (a markdown
 	 * note changing, appearing, or disappearing). Keying the graph to dataVersion
 	 * instead would re-invert every link after a .base edit or a settings change,
@@ -331,11 +340,18 @@ export default class BasesPowerPackPlugin extends Plugin {
 	 * settings property-name autocompletes so a user picks a real key instead of
 	 * typing one that doesn't exist and getting a silently empty view. */
 	getFrontmatterKeys(): string[] {
+		const notes = this.getNotesSnapshot();
+		// Memoized on the snapshot array: every note change drops that array, so
+		// identity is an exact "has anything changed" check. Without it every
+		// render scanned and sorted every note's keys.
+		if (this.frontmatterKeysCache?.source === notes) return [...this.frontmatterKeysCache.keys];
 		const keys = new Set<string>();
-		for (const note of this.getNotesSnapshot()) {
+		for (const note of notes) {
 			for (const k of Object.keys(note.frontmatter)) keys.add(k);
 		}
-		return Array.from(keys).sort((a, b) => a.localeCompare(b));
+		const sorted = Array.from(keys).sort((a, b) => a.localeCompare(b));
+		this.frontmatterKeysCache = { source: notes, keys: sorted };
+		return [...sorted];
 	}
 
 	/** Drop the cached snapshot so the next read rebuilds from scratch — the
@@ -439,11 +455,16 @@ export default class BasesPowerPackPlugin extends Plugin {
 	async getResolvedView(): Promise<ResolvedView> {
 		const key = this.resolvedKey();
 		if (this.resolvedCache && this.resolvedCache.key === key) return this.resolvedCache.view;
+		const version = this.dataVersion;
 		const view = await resolveViewRows(this.app, this);
-		// Re-derive the key AFTER resolving: building the body index for the first
-		// time bumps its version mid-resolve, and storing the pre-resolve key would
-		// miss on the very next call and re-walk the vault for nothing.
-		this.resolvedCache = { key: this.resolvedKey(), view };
+		// Cache only when nothing changed while resolving: a note patched during
+		// the awaits (it bumps dataVersion) may or may not be in these rows, and
+		// caching them under the NEW version would serve the stale note until some
+		// unrelated change. The re-render that change scheduled then resolves anew.
+		// The key is re-derived AFTER resolving because building the body index
+		// for the first time bumps its version mid-resolve; storing the pre-resolve
+		// key would miss on the very next call and re-walk the vault for nothing.
+		if (this.dataVersion === version) this.resolvedCache = { key: this.resolvedKey(), view };
 		return view;
 	}
 
@@ -452,24 +473,125 @@ export default class BasesPowerPackPlugin extends Plugin {
 	 * writes. The inverses are applied with `record: false` so undoing an edit
 	 * doesn't push another entry onto the stack.
 	 */
+	/**
+	 * Run a note mutation once every earlier one has finished (see
+	 * query/mutationQueue.ts). `token` is the held mutation's own token: an inner
+	 * write passes it and runs at once instead of waiting behind itself.
+	 */
+	mutate<T>(label: string, fn: (token: MutationToken) => Promise<T>, token?: MutationToken): Promise<T> {
+		return this.mutations.run(label, fn, token);
+	}
+
+	/**
+	 * A multi-note operation as ONE queued mutation and ONE undo entry: the batch
+	 * is opened when the operation gets the queue and committed before the queue
+	 * is released, so no other edit can record in between. Writes passed the
+	 * batch run inside the mutation.
+	 */
+	runBatch<T>(label: string, fn: (batch: UndoBatch) => Promise<T>): Promise<T> {
+		return this.mutate(label, async (token) => {
+			const batch = this.undo.beginBatch(label);
+			batch.mutation = token;
+			try {
+				return await fn(batch);
+			} finally {
+				this.undo.commitBatch(batch);
+			}
+		});
+	}
+
 	async performUndo(): Promise<void> {
-		const entry = this.undo.pop();
-		if (!entry) return;
+		// One undo at a time. pop() is synchronous but each note is awaited, so a
+		// double-click on Undo (or the command while the button's undo runs) would
+		// otherwise interleave two entries' writes and leave notes on an
+		// intermediate value. A trigger while one is running (or waiting for the
+		// queue) is ignored, not queued.
+		if (this.undoInFlight) return;
+		this.undoInFlight = true;
+		let undone = false;
+		try {
+			// The pop happens INSIDE the queue: an in-flight batch commits its entry
+			// first, so undo reverses the newest edit, not the one beneath it.
+			undone = await this.mutate("Undo", async (token) => {
+				const entry = this.undo.pop();
+				if (!entry) return false;
+				await this.applyUndoEntry(entry, token);
+				return true;
+			});
+		} finally {
+			this.undoInFlight = false;
+		}
+		if (undone) this.refreshViews();
+	}
+
+	/** True while {@link performUndo} is applying (or waiting to apply) an entry. */
+	private undoInFlight = false;
+
+	private async applyUndoEntry(entry: UndoEntry, mutation: MutationToken): Promise<void> {
 		let ok = 0;
+		const refusals: Array<{ name: string; reason: string }> = [];
+		const onRefuse = (name: string, reason: string): void => {
+			refusals.push({ name, reason });
+		};
 		// Newest first. A batch can write one note (or one task line) more than
 		// once (two FLATTEN copies of a note, several tasks on one host note), and
 		// each inverse holds the value the previous write left. Applied oldest
 		// first, undo would end on an intermediate value instead of the original.
+		// Every inverse is compare-and-swap (frontmatter: per key; task: the whole
+		// line), so a note edited since is refused, never overwritten.
 		for (const note of [...entry.notes].reverse()) {
-			if (await writeRowProperties(this, note.path, note.writes, { record: false })) ok++;
+			if (await writeRowProperties(this, note.path, note.writes, { record: false, onRefuse, mutation })) ok++;
+		}
+		if (entry.restore) {
+			try {
+				await entry.restore({ restored: ok, total: entry.notes.length });
+			} catch (error) {
+				console.error("Bases Power Pack: could not restore settings on undo", error);
+			}
 		}
 		const missed = entry.notes.length - ok;
-		// A note may have been renamed, moved or deleted since the edit, or a task
-		// line edited again (its undo then refuses rather than overwrite the newer
-		// text, with its own notice). Say so rather than report a clean undo.
-		const detail = missed > 0 ? ` (${missed} couldn't be restored)` : "";
-		new Notice(`Undid "${entry.label}" — restored ${ok} note${ok === 1 ? "" : "s"}${detail}.`);
-		this.refreshViews();
+		// A note may have been renamed, moved or deleted since the edit, or edited
+		// again. Say so rather than report a clean undo.
+		let detail = "";
+		if (missed > 0) {
+			const first = refusals[0];
+			detail = ` (${missed} couldn't be restored${first ? `: "${first.name}": ${first.reason}` : ""})`;
+		}
+		new Notice(`Undid "${entry.label}" — restored ${ok} note${ok === 1 ? "" : "s"}${detail}.`, missed > 0 ? 8000 : undefined);
+	}
+
+	/** Broken expressions already reported this session, so a re-render doesn't
+	 * repeat the notice. */
+	private reportedExpressionErrors = new Set<string>();
+
+	/** Tell the user, once per distinct source, that an expression the view
+	 * depends on doesn't compile (it would otherwise just empty the view). */
+	noticeBrokenExpression(where: string, source: string, error: string, effect = "so it matches nothing"): void {
+		const id = `${where}\u0000${source}`;
+		if (this.reportedExpressionErrors.has(id)) return;
+		this.reportedExpressionErrors.add(id);
+		new Notice(`Bases Power Pack: ${where} has an expression that can't be read, ${effect}: ${source} (${error}).`, 10000);
+	}
+
+	/** Set once the body-read failure notice has been shown this session. */
+	private reportedBodyReadFailures = false;
+
+	/**
+	 * Say, once per session, that some notes' bodies couldn't be read: their
+	 * inline fields and task rows are missing from every view, which otherwise
+	 * looks like the notes simply have none. The paths go to the console.
+	 */
+	noticeBodyReadFailures(): void {
+		if (this.reportedBodyReadFailures) return;
+		const failures = this.bodyIndex.getReadFailures();
+		if (failures.size === 0) return;
+		this.reportedBodyReadFailures = true;
+		console.warn("Bases Power Pack: couldn't read these notes' text:", Object.fromEntries(failures));
+		const n = failures.size;
+		new Notice(
+			`Bases Power Pack: ${n} note${n === 1 ? "" : "s"} couldn't be read, so ${n === 1 ? "its" : "their"} inline fields and tasks are missing from the views. See the developer console for which.`,
+			10000
+		);
 	}
 
 	/** Non-leaf hosts (the native Bases view) subscribed to plugin-wide refreshes via
@@ -516,12 +638,13 @@ export default class BasesPowerPackPlugin extends Plugin {
 		}
 		if (targets.length === 0) return;
 
-		const batch = this.undo.beginBatch(`Retarget ${targets.length} child note${targets.length === 1 ? "" : "s"}`);
-		let ok = 0;
-		for (const target of targets) {
-			if (await writeRowProperties(this, target.path, [{ key: parentProp, value: target.newParent }], { batch })) ok++;
-		}
-		this.undo.commitBatch(batch);
+		const ok = await this.runBatch(`Retarget ${targets.length} child note${targets.length === 1 ? "" : "s"}`, async (batch) => {
+			let written = 0;
+			for (const target of targets) {
+				if (await writeRowProperties(this, target.path, [{ key: parentProp, value: target.newParent }], { batch })) written++;
+			}
+			return written;
+		});
 		if (ok > 0) {
 			new Notice(`Bases Power Pack: repointed ${ok} child note${ok === 1 ? "" : "s"} after rename.`);
 			this.refreshViews();
@@ -694,7 +817,7 @@ export default class BasesPowerPackPlugin extends Plugin {
 	}
 
 	async loadSettings(): Promise<void> {
-		const data: unknown = await this.loadData();
+		const data = await this.readStoredSettings();
 		const loaded =
 			data !== null && typeof data === "object" ? (data as Partial<BasesPowerPackSettings>) : {};
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, loaded);
@@ -763,10 +886,48 @@ export default class BasesPowerPackPlugin extends Plugin {
 		this.settings.dismissedHints = sanitizeStringArray(this.settings.dismissedHints, []);
 	}
 
-	// Serialize writes: overlapping saveData calls (e.g. per-keystroke license
-	// verification) could otherwise finish out of order, letting a stale
-	// serialization win on disk.
-	private savePromise: Promise<void> = Promise.resolve();
+	/**
+	 * True when data.json exists but could neither be read nor copied aside.
+	 * Every save is then skipped for the session: the first one would replace
+	 * the user's only copy of their filters, boards and license with defaults.
+	 */
+	private holdWrites = false;
+	/** One write at a time, newest state last; see {@link SerialWriter}. */
+	private settingsWriter: SerialWriter | null = null;
+	/** Throttles the save-failure notice: a failing disk fails every keystroke. */
+	private lastSaveFailureNotice = 0;
+
+	/** The plugin folder, or null outside a real install (then the stock API is used). */
+	private settingsDir(): string | null {
+		const dir = this.manifest?.dir;
+		return dir && this.app.vault.adapter ? normalizePath(dir) : null;
+	}
+
+	/**
+	 * data.json through the adapter, NOT `loadData`, which resolves `undefined`
+	 * for a corrupt file and so cannot tell "unreadable" from "fresh install".
+	 * See src/settingsStore.ts.
+	 */
+	private async readStoredSettings(): Promise<unknown> {
+		const dir = this.settingsDir();
+		if (!dir) return this.loadData();
+		const outcome = await loadSettingsFile(this.app.vault.adapter, dir, Date.now());
+		if (outcome.kind === "ok") return outcome.data;
+		console.error("Bases Power Pack: could not read settings", outcome.error);
+		if (outcome.kind === "recovered") {
+			new Notice(
+				`Bases Power Pack: your settings could not be read, so defaults are in use. The unreadable file was kept as ${outcome.backupPath}.`,
+				15000,
+			);
+		} else {
+			this.holdWrites = true;
+			new Notice(
+				"Bases Power Pack: your settings could not be read. To protect them, nothing will be saved until you reload Obsidian.",
+				15000,
+			);
+		}
+		return null;
+	}
 
 	async saveSettings(opts?: { invalidateResolved?: boolean }): Promise<void> {
 		// Any settings change can alter the resolved rows (active base, saved-filter
@@ -776,8 +937,27 @@ export default class BasesPowerPackPlugin extends Plugin {
 		// applied-after-resolution controls (Kanban sort / hide-done) opt out so a
 		// toggle doesn't re-parse the .base and rebuild every Row on a big vault.
 		if (opts?.invalidateResolved !== false) this.invalidateResolved();
-		this.savePromise = this.savePromise.then(() => this.saveData(this.settings));
-		return this.savePromise;
+		if (this.holdWrites) return;
+		const dir = this.settingsDir();
+		if (!dir) {
+			await this.saveData(this.settings);
+			return;
+		}
+		// Through the adapter, NOT `saveData`, which swallows write errors. Still
+		// never rejects to the ~70 callers (mostly UI handlers): the failure is
+		// reported here instead of vanishing.
+		const adapter = this.app.vault.adapter;
+		this.settingsWriter ??= new SerialWriter((data) => adapter.write(`${dir}/data.json`, data));
+		try {
+			await this.settingsWriter.write(() => JSON.stringify(this.settings, null, 2));
+		} catch (err) {
+			console.error("Bases Power Pack: could not save settings", err);
+			const now = Date.now();
+			if (now - this.lastSaveFailureNotice > 10000) {
+				this.lastSaveFailureNotice = now;
+				new Notice("Bases Power Pack: your settings could not be saved. See the console for the cause.");
+			}
+		}
 	}
 }
 

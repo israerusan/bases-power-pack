@@ -1,7 +1,7 @@
 import { Menu, Notice, normalizePath, type HoverParent, type HoverPopover } from "obsidian";
 import type BasesPowerPackPlugin from "../main";
-import { COMPUTED_FILE_PROPS, type RawNote, type Row } from "../model/row";
-import { notePathOf } from "../model/rowId";
+import { writableFieldKey, type Row } from "../model/row";
+import { isTaskRow, notePathOf } from "../model/rowId";
 import {
 	buildBoardModel,
 	columnHue,
@@ -10,26 +10,30 @@ import {
 	formatCardField,
 	isRowDone,
 	priorityClass,
+	renameColumnSettings,
+	undoColumnRename,
 	reorderColumns,
 	type KanbanColumn,
 	type KanbanSort,
 } from "../query/kanban";
 import { toIsoDateKey, todayIso } from "../query/dates";
+import { applyTaskWrites } from "../query/tasks";
 import { avatarFor, progressPercent } from "../query/cardLayout";
 import { childStats, computeBlockers, indexByName, indexChildren } from "../query/relations";
 import { computeRollup } from "../query/rollup";
-import { buildQuickAddTitle } from "../query/kanbanActions";
+import { buildQuickAddTitle, quickAddTaskLine } from "../query/kanbanActions";
 import { coerceFieldInput, formatFieldForEdit } from "../query/inlineEdit";
 import { coerceLiteral, computeRuleWrites, rulesForTransition } from "../query/automation";
-import { flattenElementWrites } from "../query/flatten";
+import { flattenElementWrites, lookupFieldCI } from "../query/flatten";
 import { dropWouldExceed, formatWipCount, isOverWip, limitFor, sanitizeWipLimit } from "../query/wip";
 import { parseRank, planReorder, type RankItem } from "../query/ranking";
 import { evaluateSafe, toBool, toStr } from "../engine/expression";
 import {
 	createSeededNote,
 	noticeFlattenRefused,
+	RefusalLog,
+	writeMarkedRowFields,
 	writeRowFields,
-	writeRowProperties,
 	writeRowProperty,
 	type PropertyWrite,
 } from "./viewData";
@@ -263,6 +267,14 @@ export class KanbanBoard implements HoverParent {
 	/** The column-chrome surface (add/remove/rename/WIP/collapse/column-sets) is offered. */
 	private get canColumnChrome(): boolean {
 		return this.host.capabilities.canColumnChrome;
+	}
+
+	/** The cards are checkbox lines (task rows), not whole notes. */
+	private get isTaskBoard(): boolean {
+		if (this.input.rows.some((r) => isTaskRow(r.id))) return true;
+		// An empty task board has no rows to tell by; the standalone host follows the setting.
+		const s = this.plugin.settings;
+		return this.input.showControls && s.isPro && s.rowSource === "tasks";
 	}
 
 	/** Open the plugin's settings tab — the empty-state "Choose another property" CTA. */
@@ -868,7 +880,7 @@ export class KanbanBoard implements HoverParent {
 	): void {
 		// A computed field (file.tags, file.folder, a base formula) has no property to
 		// write: editing it would create a bogus frontmatter key shadowing the real value.
-		if (this.isComputedField(this.input.formulas, field)) {
+		if (this.isComputedField(this.input.formulas, field, row)) {
 			this.renderFieldContent(card.createDiv({ cls: "bpp-card-meta" }), row, field, display, ctx);
 			return;
 		}
@@ -994,7 +1006,7 @@ export class KanbanBoard implements HoverParent {
 				return;
 			}
 			const { value, remove } = coerceFieldInput(field, input.value, previous);
-			await writeRowFields(this.plugin, row, [{ key: field, value, remove }], { label: `Edit "${field}"` });
+			await writeRowFields(this.plugin, row, [{ key: field, value, remove }], { formulas: this.input.formulas, label: `Edit "${field}"` });
 			this.host.requestRender();
 		};
 		input.addEventListener("click", (event) => event.stopPropagation());
@@ -1090,7 +1102,7 @@ export class KanbanBoard implements HoverParent {
 			}
 		}
 
-		rowActions.addCommonRowMenuItems(this.host.rowEnv, menu, row, this.plugin.settings.kanbanCardFields, after);
+		rowActions.addCommonRowMenuItems(this.host.rowEnv, menu, row, this.plugin.settings.kanbanCardFields, after, this.input.formulas);
 		rowActions.showMenuAtAnchor(menu, anchor);
 	}
 
@@ -1198,34 +1210,63 @@ export class KanbanBoard implements HoverParent {
 		}).open();
 	}
 
-	/** Rewrite the group property from `from` to `to` on every note in that column,
+	/** Rewrite the group property from `from` to `to` on every card in that column,
 	 * confirming first when the rename would touch more than a few notes. */
 	private applyColumnRename(groupBy: string, from: string, to: string): void {
 		if (!to || to === from) return;
 		const key = groupBy || "status";
-		// Scope the rewrite to THIS board's rows — the resolved base/filter set, the same
-		// membership the column shows. Only rows whose RAW frontmatter[key] equals `from`
-		// are writable (a formula/computed group-by can't be written without shadowing it).
-		const boardRows = this.lastColumnRows.get(from) ?? [];
-		// One entry per NOTE: on a task or FLATTEN board several rows share a note,
-		// and rewriting it once per row would stack undo records for one change.
-		const targets = [...new Map(boardRows.map((r) => [r.note.path, r.note])).values()].filter(
-			(n) => toStr(n.frontmatter[key]) === from
-		);
-		if (boardRows.length > 0 && targets.length === 0) {
+		if (this.isComputedField(this.input.formulas, key, this.input.rows.filter((r) => toStr(r.scope.get(key)) === from))) {
 			new Notice(`"${key}" is a formula or computed field — rename the value at its source, not from the board.`);
 			return;
 		}
-		const vaultWide = this.plugin.getNotesSnapshot().filter((n) => toStr(n.frontmatter[key]) === from).length;
+		// Scope the rewrite to THIS board's rows — the resolved base/filter set, the same
+		// membership the column shows — and write each one the way a drag would: a task
+		// card's own line, one element of a FLATTEN list, a note's frontmatter. (Writing
+		// `key: to` straight to every note turned a FLATTEN list into a scalar, skipped
+		// multi-value notes, and on a task board rewrote the HOST notes' frontmatter.)
+		const boardRows = this.lastColumnRows.get(from) ?? [];
+		const targets: Row[] = [];
+		const seenNotes = new Set<string>();
+		let notStored = 0;
+		for (const row of boardRows) {
+			const perRow = isTaskRow(row.id) || row.flatten?.binding === key;
+			if (!perRow) {
+				// One write per NOTE: several FLATTEN copies of a note can share a column,
+				// and rewriting it once per copy would stack undo records for one change.
+				if (seenNotes.has(row.note.path)) continue;
+				seenNotes.add(row.note.path);
+				// Only a value the note stores in its frontmatter can be renamed here.
+				const stored = lookupFieldCI(row.note.frontmatter, writableFieldKey(key, this.input.formulas, row.note.frontmatter) ?? key);
+				if (!stored.found || toStr(stored.value) !== from) {
+					notStored++;
+					continue;
+				}
+			}
+			targets.push(row);
+		}
+		if (boardRows.length > 0 && targets.length === 0) {
+			new Notice(
+				`No card in "${from}" stores "${key}: ${from}" in its frontmatter (it may come from an inline field or the note's tasks), so there is nothing to rename here.`
+			);
+			return;
+		}
+		const taskBoard = targets.some((r) => isTaskRow(r.id));
+		const vaultWide = taskBoard
+			? 0
+			: this.plugin.getNotesSnapshot().filter((n) => {
+					const v = lookupFieldCI(n.frontmatter, writableFieldKey(key, this.input.formulas, n.frontmatter) ?? key);
+					return v.found && (toStr(v.value) === from || (Array.isArray(v.value) && v.value.some((e) => toStr(e) === from)));
+				}).length;
 		const excluded = Math.max(0, vaultWide - targets.length);
-		const run = (): void => void this.doColumnRename(groupBy, key, from, to, targets);
-		// A bulk frontmatter rewrite deserves a heads-up above a small threshold — and
-		// always when notes outside the current board match the old value.
+		const run = (): void => void this.doColumnRename(groupBy, key, from, to, targets, notStored);
+		const unit = taskBoard ? "card" : "note";
+		// A bulk rewrite deserves a heads-up above a small threshold — and always when
+		// notes outside the current board match the old value.
 		if (targets.length > 5 || excluded > 0) {
 			new ConfirmModal(this.plugin.app, {
 				title: "Rename column?",
 				body:
-					`This rewrites "${key}: ${from}" → "${to}" on ${targets.length} note${targets.length === 1 ? "" : "s"} in this board.` +
+					`This rewrites "${key}: ${from}" → "${to}" on ${targets.length} ${unit}${targets.length === 1 ? "" : "s"} in this board.` +
 					(excluded > 0
 						? ` ${excluded} matching note${excluded === 1 ? "" : "s"} outside the current base/filter ${excluded === 1 ? "is" : "are"} left unchanged.`
 						: ""),
@@ -1242,34 +1283,38 @@ export class KanbanBoard implements HoverParent {
 		key: string,
 		from: string,
 		to: string,
-		targets: RawNote[]
+		targets: Row[],
+		notStored: number
 	): Promise<void> {
-		let ok = 0;
-		const batch = this.plugin.undo.beginBatch(`Rename column "${from}" → "${to}"`);
-		for (const note of targets) {
-			if (await writeRowProperties(this.plugin, note.path, [{ key, value: to }], { batch })) ok++;
-		}
-		this.plugin.undo.commitBatch(batch);
-		// Carry the column's color + order identity across the rename.
-		const overrides = this.plugin.settings.kanbanColorOverrides;
-		if (overrides[from] !== undefined) {
-			overrides[to] = overrides[from];
-			delete overrides[from];
-		}
-		const order = this.plugin.settings.kanbanColumnOrder[groupBy];
-		if (order) this.plugin.settings.kanbanColumnOrder[groupBy] = order.map((n) => (n === from ? to : n));
-		const wip = this.plugin.settings.kanbanWipLimits;
-		if (wip[from] !== undefined) {
-			wip[to] = wip[from];
-			delete wip[from];
-		}
-		const collapsed = this.plugin.settings.kanbanCollapsedColumns;
-		if (collapsed[from] !== undefined) {
-			collapsed[to] = collapsed[from];
-			delete collapsed[from];
-		}
+		const log = new RefusalLog();
+		// One queued mutation: no other edit can record an undo entry between this
+		// rename's first write and its commit.
+		const ok = await this.plugin.runBatch(`Rename column "${from}" → "${to}"`, async (batch) => {
+			let written = 0;
+			for (const row of targets) {
+				if (await writeRowFields(this.plugin, row, [{ key, value: to }], { formulas: this.input.formulas, batch, onRefuse: log.collect })) written++;
+			}
+			// Carry the column's color, order, WIP limit, collapsed state and extra-column
+			// entry across the rename — and move them back if the rename is undone, or the
+			// restored column comes back without its settings.
+			// Only when the column really moved: if every write was refused, the cards are
+			// still in "from" and its settings must stay with it.
+			if (written > 0 || targets.length === 0) {
+				const record = renameColumnSettings(this.plugin.settings, groupBy, from, to);
+				// Reverse exactly what the rename did, against the settings as they are at
+				// undo time, so later changes survive; skipped when no card came back.
+				batch.restore = async (outcome) => {
+					if (undoColumnRename(this.plugin.settings, record, outcome)) {
+						await this.plugin.saveSettings({ invalidateResolved: false });
+					}
+				};
+			}
+			return written;
+		});
 		await this.plugin.saveSettings();
-		new Notice(`Renamed "${from}" → "${to}" on ${ok} note${ok === 1 ? "" : "s"}.`);
+		log.report("cards");
+		const skipped = notStored > 0 ? ` ${notStored} card${notStored === 1 ? "" : "s"} whose value isn't stored in frontmatter ${notStored === 1 ? "was" : "were"} left as ${notStored === 1 ? "it was" : "they were"}.` : "";
+		new Notice(`Renamed "${from}" → "${to}" on ${ok} card${ok === 1 ? "" : "s"}.${skipped}`);
 		this.host.requestRender();
 	}
 
@@ -1287,31 +1332,31 @@ export class KanbanBoard implements HoverParent {
 
 	private async applyBulk(rows: Row[], prop: string, op: BulkOp, value: string): Promise<void> {
 		// Refuse to write a computed field — a `file.*` accessor or a base formula.
-		if (COMPUTED_FILE_PROPS.has(prop) || Object.prototype.hasOwnProperty.call(this.input.formulas, prop)) {
+		if (this.isComputedField(this.input.formulas, prop, rows)) {
 			new Notice(`"${prop}" is a computed/formula field — edit it at its source, not in bulk.`);
 			return;
 		}
 		let ok = 0;
 		let skipped = 0;
-		const batch = this.plugin.undo.beginBatch(
-			`Bulk ${op} "${prop}" on ${rows.length} note${rows.length === 1 ? "" : "s"}`
-		);
-		for (const row of rows) {
-			const write: PropertyWrite =
-				op === "clear"
-					? { key: prop, remove: true }
-					: op === "toggle"
-						? { key: prop, value: !toBool(row.scope.get(prop)) }
-						: { key: prop, value: coerceLiteral(value) };
-			const safe = flattenElementWrites(row, [write]);
-			if (!safe) {
-				skipped++;
-				continue;
+		const log = new RefusalLog();
+		await this.plugin.runBatch(`Bulk ${op} "${prop}" on ${rows.length} note${rows.length === 1 ? "" : "s"}`, async (batch) => {
+			for (const row of rows) {
+				const write: PropertyWrite =
+					op === "clear"
+						? { key: prop, remove: true }
+						: op === "toggle"
+							? { key: prop, value: !toBool(row.scope.get(prop)) }
+							: { key: prop, value: coerceLiteral(value) };
+				const safe = flattenElementWrites(row, [write]);
+				if (!safe) {
+					skipped++;
+					continue;
+				}
+				if (await writeMarkedRowFields(this.plugin, row, safe, { formulas: this.input.formulas, batch, onRefuse: log.collect })) ok++;
 			}
-			if (await writeRowProperties(this.plugin, row.id, safe, { batch })) ok++;
-		}
-		this.plugin.undo.commitBatch(batch);
+		});
 		if (skipped > 0) noticeFlattenRefused(prop, skipped);
+		log.report("cards");
 		new Notice(`Updated "${prop}" on ${ok} note${ok === 1 ? "" : "s"}.`);
 		this.host.requestRender();
 	}
@@ -1511,11 +1556,11 @@ export class KanbanBoard implements HoverParent {
 		if (!crossColumn && !crossLane) return;
 
 		// Refuse to move onto a computed field — a `file.*` accessor or a base formula.
-		if (crossColumn && this.isComputedField(this.input.formulas, key)) {
+		if (crossColumn && this.isComputedField(this.input.formulas, key, row)) {
 			new Notice(`"${key}" is a computed/formula field — cards grouped by it can't be moved here.`);
 			return;
 		}
-		if (crossLane && laneProp !== null && this.isComputedField(this.input.formulas, laneProp)) {
+		if (crossLane && laneProp !== null && this.isComputedField(this.input.formulas, laneProp, row)) {
 			new Notice(`"${laneProp}" is a computed/formula field — cards can't be moved across swimlanes here.`);
 			return;
 		}
@@ -1548,7 +1593,7 @@ export class KanbanBoard implements HoverParent {
 			return;
 		}
 		const automationWrites = crossColumn ? writes.length - 1 - (crossLane ? 1 : 0) : 0;
-		const ok = await writeRowProperties(this.plugin, row.id, safe, { label: `Move to "${columnName}"` });
+		const ok = await writeMarkedRowFields(this.plugin, row, safe, { formulas: this.input.formulas, label: `Move to "${columnName}"` });
 		if (ok && automationWrites > 0) {
 			new Notice(`Moved to "${columnName}" · ${automationWrites} automation write${automationWrites === 1 ? "" : "s"}.`);
 		}
@@ -1637,18 +1682,18 @@ export class KanbanBoard implements HoverParent {
 		const movedRow = this.input.rows.find((r) => r.id === rowId);
 		if (!movedRow) return;
 		// The rank property must be a real writable frontmatter key.
-		if (COMPUTED_FILE_PROPS.has(rankProp) || Object.prototype.hasOwnProperty.call(this.input.formulas, rankProp)) {
+		if (this.isComputedField(this.input.formulas, rankProp, movedRow)) {
 			new Notice(`"${rankProp}" is a computed/formula field — pick a plain property for the manual order.`);
 			return;
 		}
 
 		const crossColumn = toStr(movedRow.scope.get(group)) !== columnName;
 		const crossLane = laneProp !== null && laneKeyOf(movedRow, laneProp) !== laneKey;
-		if (crossColumn && this.isComputedField(this.input.formulas, group)) {
+		if (crossColumn && this.isComputedField(this.input.formulas, group, movedRow)) {
 			new Notice(`"${group}" is a computed/formula field — cards grouped by it can't be moved here.`);
 			return;
 		}
-		if (crossLane && laneProp !== null && this.isComputedField(this.input.formulas, laneProp)) {
+		if (crossLane && laneProp !== null && this.isComputedField(this.input.formulas, laneProp, movedRow)) {
 			new Notice(`"${laneProp}" is a computed/formula field — cards can't be moved across swimlanes here.`);
 			return;
 		}
@@ -1691,7 +1736,6 @@ export class KanbanBoard implements HoverParent {
 
 		const rankById = new Map(rankWrites.map((w) => [w.id, w.rank]));
 		const label = crossColumn || crossLane ? `Move to "${columnName}"` : "Reorder card";
-		const batch = this.plugin.undo.beginBatch(label);
 
 		// The moved card: its rank (if it changed) plus, for a cross-column/lane drop, the
 		// group/lane writes and any Move Rules that fire on entering this column.
@@ -1711,21 +1755,44 @@ export class KanbanBoard implements HoverParent {
 			this.host.requestRender();
 			return;
 		}
-		if (safeMoved.length > 0) await writeRowProperties(this.plugin, rowId, safeMoved, { batch });
-
-		// Every other card touched by a renumber gets its rank only.
-		for (const write of rankWrites) {
-			if (write.id === rowId) continue;
-			await writeRowProperties(this.plugin, write.id, [{ key: rankProp, value: write.rank }], { batch });
+		const log = new RefusalLog();
+		const byId = new Map(cellRows.map((r) => [r.id, r]));
+		const moved = await this.plugin.runBatch(label, async (batch) => {
+			// The moved card first. If ITS write fails (a stale or ambiguous task, a refused
+			// FLATTEN element, a deleted note), the move didn't happen: stop before any
+			// neighbour is renumbered around a card that never arrived.
+			if (safeMoved.length > 0 && !(await writeMarkedRowFields(this.plugin, movedRow, safeMoved, { formulas: this.input.formulas, batch }))) {
+				return false;
+			}
+			// Every other card touched by a renumber gets its rank only. A failure here
+			// leaves a partial renumber; it's reported, and undo reverts what landed.
+			for (const write of rankWrites) {
+				if (write.id === rowId) continue;
+				const other = byId.get(write.id);
+				if (!other) continue;
+				await writeMarkedRowFields(this.plugin, other, [{ key: rankProp, value: write.rank }], { formulas: this.input.formulas, batch, onRefuse: log.collect });
+			}
+			return true;
+		});
+		if (!moved) {
+			this.host.requestRender();
+			return;
 		}
-		this.plugin.undo.commitBatch(batch);
+		log.report("other cards (the manual order is only partly renumbered)");
 		this.host.requestRender();
 	}
 
 	/** True when `prop` is a computed `file.*` accessor or a base formula — a field a card
-	 * move must never overwrite with a literal. */
-	private isComputedField(formulas: Record<string, string>, prop: string): boolean {
-		return COMPUTED_FILE_PROPS.has(prop) || Object.prototype.hasOwnProperty.call(formulas, prop);
+	 * move must never overwrite with a literal — for the rows about to be written. A task
+	 * row whose own line carries `prop` can write it even when a formula shares the name
+	 * (the same rule the write path applies, see `taskWriteKey`), so a guard over several
+	 * rows refuses only when NONE of them can; the write path then refuses the rest one by
+	 * one. Without rows (a new note) it is the plain note rule. */
+	private isComputedField(formulas: Record<string, string>, prop: string, rows?: Row | readonly Row[]): boolean {
+		// Includes Obsidian's `formula.X` namespace; `note.X` is the writable property X.
+		const list: readonly Row[] = rows === undefined ? [] : isRowList(rows) ? rows : [rows];
+		if (list.length === 0) return rowActions.isComputedField(prop, formulas);
+		return list.every((r) => rowActions.isComputedField(prop, formulas, r));
 	}
 
 	// ---- auto-scroll, touch, swimlanes, multi-select --------------------------
@@ -2091,11 +2158,11 @@ export class KanbanBoard implements HoverParent {
 			return;
 		}
 		const movingColumn = targetRows.filter((r) => toStr(r.scope.get(group)) !== columnName);
-		if (movingColumn.length > 0 && this.isComputedField(formulas, group)) {
+		if (movingColumn.length > 0 && this.isComputedField(formulas, group, movingColumn)) {
 			new Notice(`"${group}" is a computed/formula field — cards grouped by it can't be moved here.`);
 			return;
 		}
-		if (laneProp !== null && this.isComputedField(formulas, laneProp)) {
+		if (laneProp !== null && this.isComputedField(formulas, laneProp, targetRows)) {
 			new Notice(`"${laneProp}" is a computed/formula field — cards can't be moved across swimlanes here.`);
 			return;
 		}
@@ -2110,31 +2177,33 @@ export class KanbanBoard implements HoverParent {
 			}
 		}
 
-		const batch = this.plugin.undo.beginBatch(`Move ${targetRows.length} cards to "${columnName}"`);
+		const log = new RefusalLog();
 		let moved = 0;
 		let refused = 0;
-		for (const r of targetRows) {
-			const crossColumn = toStr(r.scope.get(group)) !== columnName;
-			const crossLane = laneProp !== null && laneKeyOf(r, laneProp) !== laneKey;
-			if (!crossColumn && !crossLane) continue;
-			const writes: PropertyWrite[] = [];
-			if (crossColumn) {
-				writes.push({ key: group, value: columnName });
-				if (this.plugin.settings.isPro) {
-					const matched = rulesForTransition(this.plugin.settings.automations, group, columnName);
-					writes.push(...computeRuleWrites(matched, (k) => r.scope.get(k), new Date()));
+		await this.plugin.runBatch(`Move ${targetRows.length} cards to "${columnName}"`, async (batch) => {
+			for (const r of targetRows) {
+				const crossColumn = toStr(r.scope.get(group)) !== columnName;
+				const crossLane = laneProp !== null && laneKeyOf(r, laneProp) !== laneKey;
+				if (!crossColumn && !crossLane) continue;
+				const writes: PropertyWrite[] = [];
+				if (crossColumn) {
+					writes.push({ key: group, value: columnName });
+					if (this.plugin.settings.isPro) {
+						const matched = rulesForTransition(this.plugin.settings.automations, group, columnName);
+						writes.push(...computeRuleWrites(matched, (k) => r.scope.get(k), new Date()));
+					}
 				}
+				if (crossLane && laneProp !== null) writes.push(laneWrite(laneProp, laneKey));
+				const safe = flattenElementWrites(r, writes);
+				if (!safe) {
+					refused++;
+					continue;
+				}
+				if (safe.length > 0 && (await writeMarkedRowFields(this.plugin, r, safe, { formulas: this.input.formulas, batch, onRefuse: log.collect }))) moved++;
 			}
-			if (crossLane && laneProp !== null) writes.push(laneWrite(laneProp, laneKey));
-			const safe = flattenElementWrites(r, writes);
-			if (!safe) {
-				refused++;
-				continue;
-			}
-			if (safe.length > 0 && (await writeRowProperties(this.plugin, r.id, safe, { batch }))) moved++;
-		}
-		this.plugin.undo.commitBatch(batch);
+		});
 		this.selected.clear();
+		log.report("cards");
 		new Notice(`Moved ${moved} card${moved === 1 ? "" : "s"} to "${columnName}".`);
 		if (refused > 0) noticeFlattenRefused(group, refused);
 		this.host.requestRender();
@@ -2176,11 +2245,35 @@ export class KanbanBoard implements HoverParent {
 	): Promise<void> {
 		const title = buildQuickAddTitle(columnName);
 		const extra = template ? this.templateFields(template) : undefined;
+		const key = groupBy || "status";
+		if (this.isTaskBoard) {
+			// A task board's cards are checkbox lines: a note seeded with frontmatter
+			// alone would produce no card at all. Seed one open task carrying the
+			// column (and lane) as its own fields, through the task writer so the line
+			// reads back as exactly that.
+			const writes: PropertyWrite[] = [{ key, value: columnName }];
+			if (lane && lane.laneKey !== SWIMLANE_EMPTY && lane.swimProp && !this.isComputedField(this.input.formulas, lane.swimProp)) {
+				writes.push({ key: lane.swimProp, value: lane.laneKey });
+			}
+			const seeded = applyTaskWrites(quickAddTaskLine(), writes);
+			if (seeded.refused || seeded.inverse.length === 0) {
+				new Notice(`Bases Power Pack: couldn't add a task card to "${columnName}"${seeded.refused ? `: ${seeded.refused}` : ""}.`);
+				return;
+			}
+			try {
+				const file = await createSeededNote(this.plugin, this.plugin.settings.kanbanQuickAddFolder, key, columnName, title, extra, seeded.raw);
+				new Notice(`Created ${file.basename}`);
+			} catch (error) {
+				new Notice(`Bases Power Pack: could not create note (${String(error)}).`);
+			}
+			this.host.requestRender();
+			return;
+		}
 		try {
 			const file = await createSeededNote(
 				this.plugin,
 				this.plugin.settings.kanbanQuickAddFolder,
-				groupBy || "status",
+				key,
 				columnName,
 				title,
 				extra
@@ -2188,7 +2281,7 @@ export class KanbanBoard implements HoverParent {
 			// Seed the lane too, unless the catch-all "(empty)" band or a computed lane prop
 			// (which a literal would shadow).
 			if (lane && lane.laneKey !== SWIMLANE_EMPTY && lane.swimProp && !this.isComputedField(this.input.formulas, lane.swimProp)) {
-				await writeRowProperty(this.plugin, file.path, lane.swimProp, lane.laneKey, false, { label: "Set swimlane" });
+				await writeRowProperty(this.plugin, file.path, lane.swimProp, lane.laneKey, false, { formulas: this.input.formulas, label: "Set swimlane" });
 			}
 			new Notice(`Created ${file.basename}`);
 		} catch (error) {
@@ -2217,4 +2310,9 @@ export class KanbanBoard implements HoverParent {
 		this.touch = null;
 		this.dismissCardHover();
 	}
+}
+
+/** `Array.isArray` doesn't narrow a `readonly Row[]` union. */
+function isRowList(rows: Row | readonly Row[]): rows is readonly Row[] {
+	return Array.isArray(rows);
 }

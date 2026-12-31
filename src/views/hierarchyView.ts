@@ -71,7 +71,7 @@ export class HierarchyView extends PowerPackView {
 			return;
 		}
 
-		const resolved = await this.plugin.getResolvedView();
+		const resolved = await this.resolveView();
 		if (this.isStale(token)) return;
 
 		this.captureSearchState();
@@ -174,7 +174,7 @@ export class HierarchyView extends PowerPackView {
 	 * to (rebuild the same forest so collapsed-set membership always matches). */
 	private async collapseAll(): Promise<void> {
 		const parentProp = this.plugin.settings.hierarchyParentProp || "parent";
-		const resolved = await this.plugin.getResolvedView();
+		const resolved = await this.resolveView();
 		const rows = filterRowsByText(resolved.rows, this.searchQuery);
 		const knownPaths = new Set(this.plugin.getNotesSnapshot().map((n) => n.path));
 		const inputs: HierInput[] = rows.map((row) => ({
@@ -443,6 +443,7 @@ export class HierarchyView extends PowerPackView {
 		}
 		await writeRowProperty(this.plugin, childId, parentProp, newParentId ?? "", newParentId === null, {
 			label: newParentId === null ? "Make top-level" : "Reparent note",
+			formulas: this.viewFormulas,
 		});
 		await this.render();
 	}

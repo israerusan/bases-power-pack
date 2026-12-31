@@ -2599,6 +2599,55 @@ function numeric(args) {
 function looksDateLike(v) {
   return typeof v === "string" && /^\s*\d{4}-\d{2}-\d{2}/.test(v);
 }
+function floatingDate(v) {
+  if (v instanceof Date) return toFloating(v);
+  if (typeof v === "number") return Number.isFinite(v) ? floatingFromInstant(new Date(v)) : null;
+  if (typeof v !== "string") return null;
+  const s = v.trim();
+  if (s.length === 0) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d{1,3})\d*)?)?)?$/.exec(s);
+  if (m) {
+    const parts = m.slice(1).map((p) => p === void 0 ? 0 : Number(p));
+    const ms = m[7] === void 0 ? 0 : Number(m[7].padEnd(3, "0"));
+    return utcDate(parts[0], parts[1] - 1, parts[2], parts[3], parts[4], parts[5], ms);
+  }
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? null : floatingFromInstant(d);
+}
+function utcDate(y, mo, d, h, mi, s, ms) {
+  const out = /* @__PURE__ */ new Date(0);
+  out.setUTCFullYear(y, mo, d);
+  out.setUTCHours(h, mi, s, ms);
+  if (Number.isNaN(out.getTime())) return null;
+  const ok = out.getUTCFullYear() === y && out.getUTCMonth() === mo && out.getUTCDate() === d && out.getUTCHours() === h && out.getUTCMinutes() === mi && out.getUTCSeconds() === s;
+  return ok ? markFloating(out) : null;
+}
+var FLOATING = /* @__PURE__ */ new WeakSet();
+function markFloating(d) {
+  FLOATING.add(d);
+  return d;
+}
+function toFloating(d) {
+  if (Number.isNaN(d.getTime())) return null;
+  return FLOATING.has(d) ? d : floatingFromInstant(d);
+}
+function floatingFromInstant(d) {
+  if (Number.isNaN(d.getTime())) return null;
+  return utcDate(
+    d.getFullYear(),
+    d.getMonth(),
+    d.getDate(),
+    d.getHours(),
+    d.getMinutes(),
+    d.getSeconds(),
+    d.getMilliseconds()
+  );
+}
+function epochAsDate(v, other) {
+  var _a;
+  if (typeof v !== "number" || !(other instanceof Date || looksDateLike(other))) return v;
+  return (_a = floatingDate(v)) != null ? _a : v;
+}
 function isoDayNumber(v) {
   if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : Math.floor(v.getTime() / 864e5);
   if (typeof v !== "string") return null;
@@ -2624,7 +2673,9 @@ function arithNumber(v) {
   }
   return NaN;
 }
-function compare(a, b) {
+function compare(a0, b0) {
+  const a = epochAsDate(a0, b0);
+  const b = epochAsDate(b0, a0);
   if (a instanceof Date && b instanceof Date) {
     const ta = a.getTime();
     const tb = b.getTime();
@@ -2647,8 +2698,10 @@ function compare(a, b) {
   const sb = toStr(b);
   return sa === sb ? 0 : sa < sb ? -1 : 1;
 }
-function looseEquals(a, b) {
-  if (a === null || b === null) return a === b || isEmpty(a) && isEmpty(b);
+function looseEquals(a0, b0) {
+  if (a0 === null || b0 === null) return a0 === b0 || isEmpty(a0) && isEmpty(b0);
+  const a = epochAsDate(a0, b0);
+  const b = epochAsDate(b0, a0);
   if (a instanceof Date && b instanceof Date) {
     const ta = a.getTime();
     const tb = b.getTime();
@@ -2736,14 +2789,17 @@ var BUILTINS = {
     return isEmpty(a[0]) ? (_a = a[1]) != null ? _a : null : a[0];
   },
   list: (a) => a,
+  // A finite number is epoch ms (`date(file.mtime)`); see floatingDate for why
+  // the result is zone-independent.
   date: (a) => {
-    const d = new Date(toStr(a[0]));
-    return Number.isNaN(d.getTime()) ? null : d;
+    var _a;
+    return floatingDate((_a = a[0]) != null ? _a : null);
   },
   datediff: (a) => {
-    const d1 = new Date(toStr(a[0]));
-    const d2 = new Date(toStr(a[1]));
-    if (Number.isNaN(d1.getTime()) || Number.isNaN(d2.getTime())) return null;
+    var _a, _b;
+    const d1 = floatingDate((_a = a[0]) != null ? _a : null);
+    const d2 = floatingDate((_b = a[1]) != null ? _b : null);
+    if (!d1 || !d2) return null;
     return Math.round((d1.getTime() - d2.getTime()) / 864e5);
   },
   // today() → the LOCAL calendar date as an ISO `YYYY-MM-DD` string, so relative
@@ -2754,7 +2810,10 @@ var BUILTINS = {
     const mm = String(d.getMonth() + 1).padStart(2, "0");
     const dd = String(d.getDate()).padStart(2, "0");
     return `${d.getFullYear()}-${mm}-${dd}`;
-  }
+  },
+  // now() → the current LOCAL date and time as a floating date (Obsidian's
+  // `.base` clock: `file.mtime > now() - "1 week"`).
+  now: () => floatingFromInstant(/* @__PURE__ */ new Date())
 };
 function evalNode(node, scope) {
   switch (node.t) {
@@ -2793,6 +2852,9 @@ function evalBinary(node, scope) {
   }
   const a = evalNode(node.a, scope);
   const b = evalNode(node.b, scope);
+  if ((node.op === "<" || node.op === "<=" || node.op === ">" || node.op === ">=") && (isEmpty(a) || isEmpty(b))) {
+    return false;
+  }
   switch (node.op) {
     case "==":
     case "===":
@@ -2809,6 +2871,9 @@ function evalBinary(node, scope) {
     case ">=":
       return compare(a, b) >= 0;
     case "+": {
+      let later = shiftByDuration(a, b, 1);
+      if (later === void 0) later = shiftByDuration(b, a, 1);
+      if (later !== void 0) return later;
       const da = isoDayNumber(a);
       const db = isoDayNumber(b);
       if (da !== null || db !== null) {
@@ -2822,6 +2887,8 @@ function evalBinary(node, scope) {
       return toStr(a) + toStr(b);
     }
     case "-": {
+      const earlier = shiftByDuration(a, b, -1);
+      if (earlier !== void 0) return earlier;
       const da = isoDayNumber(a);
       if (da !== null) {
         const db = isoDayNumber(b);
@@ -2840,6 +2907,63 @@ function evalBinary(node, scope) {
   }
   return null;
 }
+var DURATION_RE = /^\s*(-?\d+(?:\.\d+)?)\s*(minute|hour|day|week|month|year)s?\s*$/i;
+var DURATION_MS = { minute: 6e4, hour: 36e5, day: 864e5, week: 6048e5 };
+function shiftByDuration(date, duration, sign) {
+  if (typeof duration !== "string") return void 0;
+  const m = DURATION_RE.exec(duration);
+  if (!m) return void 0;
+  if (!(date instanceof Date) && !looksDateLike(date)) return void 0;
+  const base = floatingDate(date);
+  if (!base) return null;
+  const n = sign * Number(m[1]);
+  const unit = m[2].toLowerCase();
+  if (hasOwnKey(DURATION_MS, unit)) {
+    const t = base.getTime() + n * DURATION_MS[unit];
+    return Number.isFinite(t) && !Number.isNaN(new Date(t).getTime()) ? markFloating(new Date(t)) : null;
+  }
+  if (!Number.isInteger(n)) return null;
+  const months = unit === "year" ? n * 12 : n;
+  const total = base.getUTCFullYear() * 12 + base.getUTCMonth() + months;
+  const y = Math.floor(total / 12);
+  const mo = total - y * 12;
+  const lastDay = new Date(Date.UTC(2e3, mo + 1, 0)).getUTCDate();
+  const day = Math.min(base.getUTCDate(), mo === 1 ? daysInFebruary(y) : lastDay);
+  return utcDate(y, mo, day, base.getUTCHours(), base.getUTCMinutes(), base.getUTCSeconds(), base.getUTCMilliseconds());
+}
+function daysInFebruary(y) {
+  return y % 4 === 0 && y % 100 !== 0 || y % 400 === 0 ? 29 : 28;
+}
+var VALUE_METHODS = {
+  contains: (r, a) => {
+    var _a;
+    if (Array.isArray(r)) return r.some((x) => {
+      var _a2;
+      return looseEquals(x, (_a2 = a[0]) != null ? _a2 : null);
+    });
+    if (r === null) return false;
+    return toStr(r).includes(toStr((_a = a[0]) != null ? _a : null));
+  },
+  isempty: (r) => isEmpty(r),
+  startswith: (r, a) => {
+    var _a;
+    return r !== null && toStr(r).startsWith(toStr((_a = a[0]) != null ? _a : null));
+  },
+  endswith: (r, a) => {
+    var _a;
+    return r !== null && toStr(r).endsWith(toStr((_a = a[0]) != null ? _a : null));
+  },
+  lower: (r) => toStr(r).toLowerCase(),
+  upper: (r) => toStr(r).toUpperCase()
+};
+function callKind(name) {
+  const lower = name.toLowerCase();
+  if (lower === "if" || lower === "prop") return "special";
+  if (lower.startsWith("file.") && hasOwnKey(FILE_METHODS, lower.slice(5))) return "file";
+  const dot = name.lastIndexOf(".");
+  if (dot > 0) return hasOwnKey(VALUE_METHODS, lower.slice(dot + 1)) ? "method" : null;
+  return hasOwnKey(BUILTINS, lower) ? "builtin" : null;
+}
 function evalCall(node, scope) {
   const name = node.name.toLowerCase();
   if (name === "if") {
@@ -2849,10 +2973,69 @@ function evalCall(node, scope) {
     const key = toStr(evalNode(node.args[0], scope));
     return normalizeValue(scope.get(key));
   }
+  const kind = callKind(node.name);
+  if (kind === "file") {
+    return FILE_METHODS[name.slice(5)](
+      node.args.map((a) => evalNode(a, scope)),
+      scope
+    );
+  }
+  if (kind === "method") {
+    const dot = node.name.lastIndexOf(".");
+    const receiver = normalizeValue(scope.get(node.name.slice(0, dot)));
+    return VALUE_METHODS[name.slice(dot + 1)](
+      receiver,
+      node.args.map((a) => evalNode(a, scope))
+    );
+  }
+  if (kind !== "builtin") throw new ExprError(`Unknown function '${node.name}'`);
   const fn = BUILTINS[name];
-  if (!fn) throw new ExprError(`Unknown function '${node.name}'`);
   const args = node.args.map((a) => evalNode(a, scope));
   return fn(args);
+}
+function linkKey(v) {
+  let s = toStr(v).trim();
+  const wiki = /^!?\[\[([^\]]*)\]\]$/.exec(s);
+  if (wiki) s = wiki[1];
+  s = s.split("|")[0].split("#")[0].trim();
+  return s.replace(/\.md$/i, "").toLowerCase();
+}
+var FILE_METHODS = {
+  // In the folder or any folder below it. `""` / `"/"` is the vault root.
+  infolder: (a, scope) => {
+    var _a;
+    const target = toStr((_a = a[0]) != null ? _a : null).trim().replace(/^\/+|\/+$/g, "");
+    const folder = toStr(normalizeValue(scope.get("file.folder"))).replace(/^\/+|\/+$/g, "");
+    if (target.length === 0) return true;
+    return folder === target || folder.startsWith(`${target}/`);
+  },
+  // Any of the given tags, nested tags included (`#project` matches `#project/a`).
+  hastag: (a, scope) => {
+    const tags = normalizeValue(scope.get("file.tags"));
+    return a.some((t) => BUILTINS.hastag([tags, t]) === true);
+  },
+  // Links TO the target (by path or basename). Needs the link graph; with it
+  // off there are no outlinks and this is false.
+  haslink: (a, scope) => {
+    var _a;
+    const target = linkKey((_a = a[0]) != null ? _a : null);
+    if (target.length === 0) return false;
+    const raw = normalizeValue(scope.get("file.outlinks"));
+    const links = Array.isArray(raw) ? raw : raw === null ? [] : [raw];
+    return links.some((l) => {
+      const key = linkKey(l);
+      return key === target || key.split("/").pop() === target;
+    });
+  },
+  // The note sets this property (to any value, empty included).
+  hasproperty: (a, scope) => {
+    var _a;
+    const key = toStr((_a = a[0]) != null ? _a : null).trim();
+    return key.length > 0 && scope.get(`note.${key}`) !== void 0;
+  }
+};
+function hasOwnKey(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
 }
 function safeArith(n) {
   return Number.isFinite(n) ? n : null;
@@ -2868,24 +3051,70 @@ function normalizeValue(v) {
   if (v === null || typeof v === "number" || typeof v === "string" || typeof v === "boolean") {
     return v;
   }
-  if (v instanceof Date) return v;
+  if (v instanceof Date) return toFloating(v);
   if (Array.isArray(v)) return v.map(normalizeValue);
   return toStr(v);
 }
 var CACHE = /* @__PURE__ */ new Map();
+var ASTS = /* @__PURE__ */ new WeakMap();
+var FAILED = /* @__PURE__ */ new Map();
 function compileExpression(source) {
   const cached = CACHE.get(source);
   if (cached) return cached;
-  const ast = new Parser(tokenize(source)).parse();
+  const failed = FAILED.get(source);
+  if (failed) throw failed;
+  let ast;
+  try {
+    ast = new Parser(tokenize(source)).parse();
+  } catch (err) {
+    const error = err instanceof ExprError ? err : new ExprError(String(err));
+    if (FAILED.size > 500) FAILED.clear();
+    FAILED.set(source, error);
+    throw error;
+  }
   const compiled = {
     source,
     eval(scope) {
       return evalNode(ast, scope);
     }
   };
+  ASTS.set(compiled, ast);
   if (CACHE.size > 500) CACHE.clear();
   CACHE.set(source, compiled);
   return compiled;
+}
+function unknownCall(node) {
+  var _a, _b, _c;
+  switch (node.t) {
+    case "call": {
+      if (callKind(node.name) === null) return node.name;
+      for (const arg of node.args) {
+        const bad = unknownCall(arg);
+        if (bad !== null) return bad;
+      }
+      return null;
+    }
+    case "unary":
+      return unknownCall(node.x);
+    case "bin":
+      return (_a = unknownCall(node.a)) != null ? _a : unknownCall(node.b);
+    case "ternary":
+      return (_c = (_b = unknownCall(node.c)) != null ? _b : unknownCall(node.a)) != null ? _c : unknownCall(node.b);
+    default:
+      return null;
+  }
+}
+function expressionError(source) {
+  if (!source.trim()) return null;
+  let compiled;
+  try {
+    compiled = compileExpression(source);
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+  const ast = ASTS.get(compiled);
+  const bad = ast ? unknownCall(ast) : null;
+  return bad === null ? null : `Unknown function '${bad}'`;
 }
 function evaluateSafe(source, scope) {
   try {
@@ -2902,7 +3131,12 @@ function toDayNumber(value) {
   const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   let ms;
   if (m) {
-    ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    const y = Number(m[1]);
+    const mo = Number(m[2]) - 1;
+    const day = Number(m[3]);
+    ms = Date.UTC(y, mo, day);
+    const d = new Date(ms);
+    if (d.getUTCFullYear() !== y || d.getUTCMonth() !== mo || d.getUTCDate() !== day) return null;
   } else {
     const d = new Date(String(value));
     if (Number.isNaN(d.getTime())) return null;
@@ -3084,11 +3318,31 @@ function planReorder(ordered, movedId, targetIndex) {
       return [{ id: movedId, rank: candidate }];
     }
   }
-  const ranks = renormalizedRanks(newOrder.length);
-  const writes = [];
+  return rankWritesFor(newOrder, index);
+}
+function rankWritesFor(newOrder, index) {
+  let lastRanked = -1;
+  let highest = -Infinity;
   newOrder.forEach((item, i) => {
-    if (item.rank !== ranks[i]) writes.push({ id: item.id, rank: ranks[i] });
+    if (i === index || item.rank === null) return;
+    lastRanked = i;
+    highest = Math.max(highest, item.rank);
   });
+  const prefixRanked = newOrder.slice(0, Math.max(0, lastRanked + 1)).every((it, i) => i === index || it.rank !== null);
+  const writes = [];
+  if (index > lastRanked && prefixRanked) {
+    const base = lastRanked >= 0 ? highest : -RANK_STEP;
+    for (let i = lastRanked + 1; i <= index; i++) {
+      const rank = base + (i - lastRanked) * RANK_STEP;
+      if (newOrder[i].rank !== rank) writes.push({ id: newOrder[i].id, rank });
+    }
+    return writes;
+  }
+  const end = Math.max(index, lastRanked);
+  const ranks = renormalizedRanks(end + 1);
+  for (let i = 0; i <= end; i++) {
+    if (newOrder[i].rank !== ranks[i]) writes.push({ id: newOrder[i].id, rank: ranks[i] });
+  }
   return writes;
 }
 
@@ -3301,6 +3555,70 @@ function formatCardField(row, field) {
 }
 function normalize2(value) {
   return toStr(value).trim().toLocaleLowerCase();
+}
+var hasOwnKey2 = (m, k) => Object.prototype.hasOwnProperty.call(m, k);
+function renameColumnSettings(maps, groupBy, from, to) {
+  const move = (m) => {
+    const toPrior = hasOwnKey2(m, to) ? { had: true, value: m[to] } : { had: false };
+    if (!hasOwnKey2(m, from)) return { moved: false, toPrior };
+    m[to] = m[from];
+    delete m[from];
+    return { moved: true, toPrior };
+  };
+  const record = {
+    groupBy,
+    from,
+    to,
+    slots: {
+      colors: move(maps.kanbanColorOverrides),
+      wip: move(maps.kanbanWipLimits),
+      collapsed: move(maps.kanbanCollapsedColumns)
+    },
+    order: { fromIndex: -1, toBefore: false },
+    extra: { fromIndex: -1, toBefore: false }
+  };
+  const order = maps.kanbanColumnOrder[groupBy];
+  if (order) {
+    record.order = { fromIndex: order.indexOf(from), toBefore: order.includes(to) };
+    maps.kanbanColumnOrder[groupBy] = dedupe(order.map((n) => n === from ? to : n));
+  }
+  const extra = maps.kanbanExtraColumns[groupBy];
+  if (extra && extra.includes(from)) {
+    record.extra = { fromIndex: extra.indexOf(from), toBefore: extra.includes(to) };
+    maps.kanbanExtraColumns[groupBy] = dedupe(extra.map((n) => n === from ? to : n));
+  }
+  return record;
+}
+function undoColumnRename(maps, record, outcome) {
+  if (outcome.total > 0 && outcome.restored === 0) return false;
+  const { from, to, groupBy } = record;
+  const back = (m, slot) => {
+    if (!slot.moved) return;
+    if (!hasOwnKey2(m, from) && hasOwnKey2(m, to)) m[from] = m[to];
+    if (slot.toPrior.had) m[to] = slot.toPrior.value;
+    else delete m[to];
+  };
+  back(maps.kanbanColorOverrides, record.slots.colors);
+  back(maps.kanbanWipLimits, record.slots.wip);
+  back(maps.kanbanCollapsedColumns, record.slots.collapsed);
+  const list = (names, info) => {
+    let out = [...names];
+    if (!out.includes(from)) {
+      const at = out.indexOf(to);
+      if (!info.toBefore && at >= 0) out[at] = from;
+      else out.splice(Math.min(info.fromIndex, out.length), 0, from);
+    }
+    if (!info.toBefore) out = out.filter((n) => n !== to);
+    return dedupe(out);
+  };
+  const order = maps.kanbanColumnOrder[groupBy];
+  if (order && record.order.fromIndex >= 0) maps.kanbanColumnOrder[groupBy] = list(order, record.order);
+  const extra = maps.kanbanExtraColumns[groupBy];
+  if (extra && record.extra.fromIndex >= 0) maps.kanbanExtraColumns[groupBy] = list(extra, record.extra);
+  return true;
+}
+function dedupe(names) {
+  return [...new Set(names)];
 }
 
 // src/query/dates.ts
@@ -3845,27 +4163,79 @@ function fileProps(note) {
   }
   return props;
 }
+function writableFieldKey(name, formulas = {}, frontmatter = {}) {
+  if (hasOwn(frontmatter, name)) return name;
+  if (COMPUTED_FILE_PROPS.has(name) || hasOwn(formulas, name)) return null;
+  if (name.startsWith("formula.") && name.length > 8) return null;
+  if (name.startsWith("note.") && name.length > 5) return name.slice(5);
+  return name;
+}
 function makeScope(note, formulas = {}, ctx, overlay) {
   var _a;
   const base = { ...(_a = note.inline) != null ? _a : {}, ...note.frontmatter, ...fileProps(note), ...overlay };
+  return makeResolvingScope(base, [overlay, note.frontmatter, note.inline], formulas, ctx);
+}
+function makeResolvingScope(base, propertySources, formulas, ctx, noteSources) {
   const memo = /* @__PURE__ */ new Map();
   const inProgress = /* @__PURE__ */ new Set();
+  let folded = null;
+  const foldedKey = (name) => {
+    if (!folded) {
+      folded = /* @__PURE__ */ new Map();
+      for (const source of propertySources) {
+        if (!source) continue;
+        for (const key of Object.keys(source)) {
+          const lower = key.toLowerCase();
+          if (!folded.has(lower) && hasOwn(base, key)) folded.set(lower, key);
+        }
+      }
+    }
+    return folded.get(name.toLowerCase());
+  };
+  const formula = (name) => {
+    var _a;
+    if (memo.has(name)) return (_a = memo.get(name)) != null ? _a : null;
+    if (inProgress.has(name)) return null;
+    inProgress.add(name);
+    let result = null;
+    try {
+      result = compileExpression(formulas[name]).eval(scope);
+    } catch (e) {
+      result = null;
+    }
+    inProgress.delete(name);
+    memo.set(name, result);
+    return result;
+  };
+  const property = (name) => {
+    if (hasOwn(base, name)) return { found: true, value: base[name] };
+    const key = foldedKey(name);
+    return key !== void 0 ? { found: true, value: base[key] } : { found: false };
+  };
   const scope = {
     get(name) {
-      if (hasOwn(base, name)) return base[name];
-      if (hasOwn(formulas, name)) {
-        if (memo.has(name)) return memo.get(name);
-        if (inProgress.has(name)) return null;
-        inProgress.add(name);
-        let result = null;
-        try {
-          result = compileExpression(formulas[name]).eval(scope);
-        } catch (e) {
-          result = null;
+      if (noteSources) {
+        const overlay = propertySources[0];
+        if (overlay && hasOwn(overlay, name)) return overlay[name];
+        if (name.startsWith("note.") && name.length > 5) {
+          const hit = lookupSources(noteSources, name.slice(5));
+          return hit.found ? hit.value : void 0;
         }
-        inProgress.delete(name);
-        memo.set(name, result);
-        return result;
+        if (name.startsWith("formula.") && name.length > 8 && hasOwn(formulas, name.slice(8))) {
+          return formula(name.slice(8));
+        }
+      }
+      if (hasOwn(base, name)) return base[name];
+      if (hasOwn(formulas, name)) return formula(name);
+      if (name.startsWith("note.") && name.length > 5) {
+        const hit = noteSources ? lookupSources(noteSources, name.slice(5)) : property(name.slice(5));
+        if (hit.found) return hit.value;
+      } else if (name.startsWith("formula.") && name.length > 8) {
+        const key = name.slice(8);
+        if (hasOwn(formulas, key)) return formula(key);
+      } else {
+        const key = foldedKey(name);
+        if (key !== void 0) return base[key];
       }
       if ((ctx == null ? void 0 : ctx.lookup) && name.includes(".")) {
         return traverseLink(scope, name, ctx.lookup);
@@ -3878,8 +4248,300 @@ function makeScope(note, formulas = {}, ctx, overlay) {
 function makeRow(note, formulas = {}, ctx, overlay) {
   return { id: note.path, name: note.name, note, scope: makeScope(note, formulas, ctx, overlay) };
 }
+function lookupSources(sources, name) {
+  for (const source of sources) {
+    if (source && hasOwn(source, name)) return { found: true, value: source[name] };
+  }
+  const lower = name.toLowerCase();
+  for (const source of sources) {
+    if (!source) continue;
+    for (const key of Object.keys(source)) {
+      if (key.toLowerCase() === lower) return { found: true, value: source[key] };
+    }
+  }
+  return { found: false };
+}
 function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+// src/model/taskRow.ts
+var TASK_ROW_PROPS = /* @__PURE__ */ new Set([
+  "task.status",
+  "task.checked",
+  "task.done",
+  "task.text",
+  "task.line",
+  "task.level",
+  "task.section",
+  "task.note",
+  "task.tags",
+  "task.parent"
+]);
+function taskProps(task) {
+  return {
+    "task.status": task.status,
+    "task.checked": task.checked,
+    "task.done": task.done,
+    "task.text": task.text,
+    "task.line": task.line,
+    "task.level": task.level,
+    "task.section": task.section,
+    "task.note": task.note,
+    "task.tags": task.tags,
+    "task.parent": task.parent
+  };
+}
+function noteProps(note, task) {
+  const props = {
+    "file.name": note.name,
+    "file.path": note.path,
+    "file.folder": note.folder,
+    "file.ext": note.ext,
+    // The union of the note's tags and the task line's own — filtering tasks
+    // by `#urgent` written on the line is the whole reason people tag tasks.
+    "file.tags": [.../* @__PURE__ */ new Set([...note.tags, ...task.tags])],
+    "file.ctime": note.ctime,
+    "file.mtime": note.mtime,
+    "file.size": note.size
+  };
+  if (note.links) Object.assign(props, note.links);
+  return props;
+}
+function makeTaskScope(note, task, formulas = {}, ctx, overlay) {
+  var _a, _b;
+  const base = {
+    ...(_a = note.inline) != null ? _a : {},
+    ...note.frontmatter,
+    ...noteProps(note, task),
+    ...task.fields,
+    ...taskProps(task),
+    ...overlay
+  };
+  return makeResolvingScope(base, [overlay, task.fields, note.frontmatter, note.inline], formulas, ctx, [
+    note.frontmatter,
+    (_b = note.noteInline) != null ? _b : note.inline
+  ]);
+}
+function taskWriteKey(name, formulas, taskFields) {
+  if (name.startsWith("note.") && name.length > 5) {
+    return {
+      refused: `"${name}" is a property of the note, shared by every task in it. Edit it in the note, not from a task card`
+    };
+  }
+  if (formulaNamespaceHit(name, formulas)) {
+    return { refused: `"${name}" is a formula or computed field, so there is no property to write` };
+  }
+  if (Object.prototype.hasOwnProperty.call(taskFields, name)) return { key: name };
+  const key = writableFieldKey(name, formulas);
+  if (key === null) return { refused: `"${name}" is a formula or computed field, so there is no property to write` };
+  return { key };
+}
+function makeTaskRow(note, task, formulas = {}, ctx, overlay) {
+  return {
+    id: task.id,
+    // A task with no text left after metadata stripping would render as a blank
+    // card; fall back to the note name so the card is still identifiable.
+    name: task.text || note.name,
+    note,
+    scope: makeTaskScope(note, task, formulas, ctx, overlay)
+  };
+}
+function buildTaskRows(notes, formulas = {}, ctx, options = {}) {
+  var _a, _b;
+  const includeDone = (_a = options.includeDone) != null ? _a : false;
+  const includeSubtasks = (_b = options.includeSubtasks) != null ? _b : true;
+  const rows = [];
+  for (const note of notes) {
+    if (!note.tasks) continue;
+    for (const task of note.tasks) {
+      if (!includeDone && task.done) continue;
+      if (!includeSubtasks && task.parent !== null) continue;
+      rows.push(makeTaskRow(note, task, formulas, ctx));
+    }
+  }
+  return rows;
+}
+function formulaNamespaceHit(name, formulas) {
+  return name.startsWith("formula.") && Object.prototype.hasOwnProperty.call(formulas, name.slice(8));
+}
+function fieldIsComputed(field, formulas, frontmatter, taskFields) {
+  if (taskFields !== void 0) {
+    if (formulaNamespaceHit(field, formulas)) return true;
+    if (Object.prototype.hasOwnProperty.call(taskFields, field)) return false;
+    if (field.startsWith("note.") && field.length > 5) return false;
+    return writableFieldKey(field, formulas) === null;
+  }
+  return writableFieldKey(field, formulas, frontmatter) === null;
+}
+
+// src/query/flatten.ts
+function sourceRowId(id) {
+  const hash = id.lastIndexOf("#");
+  if (hash <= 0) return id;
+  return /^\d+$/.test(id.slice(hash + 1)) ? id.slice(0, hash) : id;
+}
+function overlayScope(base, overlay) {
+  return {
+    get(name) {
+      if (Object.prototype.hasOwnProperty.call(overlay, name)) return overlay[name];
+      return base.get(name);
+    }
+  };
+}
+function flattenValues(value) {
+  if (Array.isArray(value)) return value;
+  return [value];
+}
+var defaultRebind = (row, id, binding, value) => ({
+  id,
+  name: row.name,
+  note: row.note,
+  scope: overlayScope(row.scope, { [binding]: value })
+});
+function defaultBinding(expression) {
+  const t = expression.trim();
+  return /^[A-Za-z_$][\w$]*(?:\.[\w$]+)*$/.test(t) ? t : "value";
+}
+function flattenRows(rows, options, rebind = defaultRebind) {
+  var _a;
+  const expression = options.expression.trim();
+  if (expression.length === 0) return [...rows];
+  const binding = ((_a = options.as) != null ? _a : "").trim() || defaultBinding(expression);
+  const meta = { binding, expression };
+  const tag = (r) => ({ ...r, flatten: meta });
+  const out = [];
+  for (const row of rows) {
+    const values = flattenValues(evaluateSafe(expression, row.scope));
+    const kept = options.keepEmpty ? values : values.filter((v) => !isEmptyValue(v));
+    if (kept.length === 0) {
+      if (options.keepEmpty) out.push(tag(rebind(row, row.id, binding, null)));
+      continue;
+    }
+    if (kept.length === 1) {
+      out.push(tag(rebind(row, row.id, binding, kept[0])));
+      continue;
+    }
+    kept.forEach((v, i) => out.push(tag(rebind(row, `${row.id}#${i}`, binding, v))));
+  }
+  return out;
+}
+function isEmptyValue(v) {
+  if (v === null || v === void 0) return true;
+  if (typeof v === "string") return v.trim().length === 0;
+  if (Array.isArray(v)) return v.length === 0;
+  return false;
+}
+function listElementWrite(source, element, write, fromList = false) {
+  if (!Array.isArray(source)) return fromList ? null : write;
+  if (Array.isArray(element)) return write;
+  const same = (a, b) => elementKey(a) === elementKey(b);
+  const at = source.findIndex((v) => same(v, element));
+  if (at < 0) {
+    if (source.length === 0 && (element === null || element === void 0)) {
+      return write.remove ? write : { ...write, value: [write.value], remove: false };
+    }
+    return null;
+  }
+  const next = [...source];
+  if (write.remove || next.some((v, i) => i !== at && same(v, write.value))) next.splice(at, 1);
+  else next[at] = write.value;
+  return { ...write, value: next, remove: false };
+}
+function elementKey(v) {
+  var _a;
+  if (v instanceof Date) return v.toISOString();
+  return (_a = JSON.stringify(v)) != null ? _a : "";
+}
+function sameFieldValue(a, b) {
+  if (a === b) return true;
+  if (a instanceof Date || b instanceof Date) {
+    if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
+    const date = a instanceof Date ? a : b;
+    const other = a instanceof Date ? b : a;
+    return typeof other === "string" && dateMatchesIso(date, other);
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((v, i) => sameFieldValue(v, b[i]));
+  }
+  const isObj = (v) => v !== null && typeof v === "object";
+  if (isObj(a) || isObj(b)) {
+    if (!isObj(a) || !isObj(b)) return false;
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    return ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && sameFieldValue(a[k], b[k]));
+  }
+  return false;
+}
+function dateMatchesIso(date, s) {
+  const t = date.getTime();
+  if (Number.isNaN(t)) return false;
+  const iso = s.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) return date.toISOString() === `${iso}T00:00:00.000Z`;
+  if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/i.test(iso)) return false;
+  const zoned = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(iso) ? iso : `${iso}Z`;
+  return Date.parse(zoned.replace(" ", "T")) === t;
+}
+function lookupFieldCI(obj, key) {
+  if (!obj) return { found: false, value: void 0 };
+  if (Object.prototype.hasOwnProperty.call(obj, key)) return { found: true, value: obj[key] };
+  const lower = key.toLowerCase();
+  const hits = Object.keys(obj).filter((k) => k.toLowerCase() === lower);
+  return hits.length === 1 ? { found: true, value: obj[hits[0]] } : { found: false, value: void 0 };
+}
+function taskItemOf(row) {
+  const tasks = row.note.tasks;
+  if (!tasks || tasks.length === 0) return void 0;
+  const id = sourceRowId(row.id);
+  return tasks.find((t) => t.id === id);
+}
+function storedValue(row, key) {
+  const task = taskItemOf(row);
+  if (task) {
+    const own2 = lookupFieldCI(task.fields, key);
+    if (own2.found) return own2.value;
+  }
+  const fm = lookupFieldCI(row.note.frontmatter, key);
+  if (fm.found) return fm.value;
+  return lookupFieldCI(row.note.inline, key).value;
+}
+function inheritedListRefusal(row, writes) {
+  var _a;
+  const task = taskItemOf(row);
+  if (!task) return null;
+  for (const w of writes) {
+    if (!((_a = w.listElement) == null ? void 0 : _a.fromList)) continue;
+    if (lookupFieldCI(task.fields, w.key).found) continue;
+    return `"${w.key}" is a list set on the note "${row.note.name}", not on this task. Edit it in the note`;
+  }
+  return null;
+}
+function flattenElementWrites(row, writes) {
+  const flat = row.flatten;
+  if (!flat) return writes;
+  const out = [];
+  const fm = row.note.frontmatter;
+  const bindingKey = writableFieldKey(flat.binding, {}, fm);
+  for (const write of writes) {
+    if (write.key !== flat.binding && (bindingKey === null || writableFieldKey(write.key, {}, fm) !== bindingKey)) {
+      out.push(write);
+      continue;
+    }
+    if (flat.binding !== flat.expression) return null;
+    const source = writableFieldKey(flat.binding, {}, row.note.frontmatter);
+    if (source === null) return null;
+    if (source.includes(".") && !Object.prototype.hasOwnProperty.call(row.note.frontmatter, source)) return null;
+    const listElement = { value: row.scope.get(flat.binding) };
+    if (Array.isArray(storedValue(row, source))) listElement.fromList = true;
+    out.push({ ...write, listElement });
+  }
+  return out;
+}
+function resolveListElement(current, write) {
+  if (!write.listElement) return write;
+  const { listElement, ...plain } = write;
+  return listElementWrite(current, listElement.value, plain, listElement.fromList === true);
 }
 
 // src/query/gallery.ts
@@ -4146,105 +4808,6 @@ function normalizeColorRules(raw) {
 // src/views/viewData.ts
 var import_obsidian2 = require("obsidian");
 
-// src/query/flatten.ts
-function sourceRowId(id) {
-  const hash = id.lastIndexOf("#");
-  if (hash <= 0) return id;
-  return /^\d+$/.test(id.slice(hash + 1)) ? id.slice(0, hash) : id;
-}
-function overlayScope(base, overlay) {
-  return {
-    get(name) {
-      if (Object.prototype.hasOwnProperty.call(overlay, name)) return overlay[name];
-      return base.get(name);
-    }
-  };
-}
-function flattenValues(value) {
-  if (Array.isArray(value)) return value;
-  return [value];
-}
-var defaultRebind = (row, id, binding, value) => ({
-  id,
-  name: row.name,
-  note: row.note,
-  scope: overlayScope(row.scope, { [binding]: value })
-});
-function defaultBinding(expression) {
-  const t = expression.trim();
-  return /^[A-Za-z_$][\w$]*(?:\.[\w$]+)*$/.test(t) ? t : "value";
-}
-function flattenRows(rows, options, rebind = defaultRebind) {
-  var _a;
-  const expression = options.expression.trim();
-  if (expression.length === 0) return [...rows];
-  const binding = ((_a = options.as) != null ? _a : "").trim() || defaultBinding(expression);
-  const meta = { binding, expression };
-  const tag = (r) => ({ ...r, flatten: meta });
-  const out = [];
-  for (const row of rows) {
-    const values = flattenValues(evaluateSafe(expression, row.scope));
-    const kept = options.keepEmpty ? values : values.filter((v) => !isEmptyValue(v));
-    if (kept.length === 0) {
-      if (options.keepEmpty) out.push(tag(rebind(row, row.id, binding, null)));
-      continue;
-    }
-    if (kept.length === 1) {
-      out.push(tag(rebind(row, row.id, binding, kept[0])));
-      continue;
-    }
-    kept.forEach((v, i) => out.push(tag(rebind(row, `${row.id}#${i}`, binding, v))));
-  }
-  return out;
-}
-function isEmptyValue(v) {
-  if (v === null || v === void 0) return true;
-  if (typeof v === "string") return v.trim().length === 0;
-  if (Array.isArray(v)) return v.length === 0;
-  return false;
-}
-function listElementWrite(source, element, write) {
-  if (!Array.isArray(source)) return write;
-  if (Array.isArray(element)) return write;
-  const same = (a, b) => elementKey(a) === elementKey(b);
-  const at = source.findIndex((v) => same(v, element));
-  if (at < 0) {
-    if (source.length === 0 && (element === null || element === void 0)) {
-      return write.remove ? write : { ...write, value: [write.value], remove: false };
-    }
-    return null;
-  }
-  const next = [...source];
-  if (write.remove || next.some((v, i) => i !== at && same(v, write.value))) next.splice(at, 1);
-  else next[at] = write.value;
-  return { ...write, value: next, remove: false };
-}
-function elementKey(v) {
-  var _a;
-  if (v instanceof Date) return v.toISOString();
-  return (_a = JSON.stringify(v)) != null ? _a : "";
-}
-function flattenElementWrites(row, writes) {
-  const flat = row.flatten;
-  if (!flat) return writes;
-  const out = [];
-  for (const write of writes) {
-    if (write.key !== flat.binding) {
-      out.push(write);
-      continue;
-    }
-    if (flat.binding !== flat.expression) return null;
-    if (flat.binding.includes(".") && !Object.prototype.hasOwnProperty.call(row.note.frontmatter, flat.binding)) return null;
-    out.push({ ...write, listElement: { value: row.scope.get(flat.binding) } });
-  }
-  return out;
-}
-function resolveListElement(current, write) {
-  if (!write.listElement) return write;
-  const { listElement, ...plain } = write;
-  return listElementWrite(current, listElement.value, plain);
-}
-
 // src/query/inlineFields.ts
 var FENCE_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
 function indentColumns(indent) {
@@ -4327,14 +4890,14 @@ function coerceInlineValue(raw) {
   }
   return coerceScalar(raw);
 }
-function stripNoise(line) {
+function maskCodeSpans(line) {
   return line.replace(/`[^`\n]*`/g, (m) => " ".repeat(m.length));
 }
 function scanLineFieldSpans(line) {
   var _a, _b;
   const out = [];
   if (/^\s*\|/.test(line)) return out;
-  let rest = stripNoise(line);
+  let rest = maskCodeSpans(line);
   const wrappers = [
     ["square", BRACKET_SQUARE_RE],
     ["round", BRACKET_ROUND_RE]
@@ -4375,7 +4938,8 @@ function scanLineFieldSpans(line) {
 function parseLineFields(line) {
   return scanLineFieldSpans(line).map((s) => ({ key: s.key, value: s.value }));
 }
-function scanInlineFields(body) {
+var TASK_LINE_RE = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[.\](?=[ \t]|$)/;
+function scanInlineFields(body, opts = {}) {
   const lines = body.split(/\r?\n/);
   const out = [];
   let i = 0;
@@ -4391,6 +4955,7 @@ function scanInlineFields(body) {
     const stripped = stripBlockComment(lines[i], inComment);
     inComment = stripped.inComment;
     if (stripped.text.trim().length === 0) continue;
+    if (opts.skipTaskLines && TASK_LINE_RE.test(stripped.text)) continue;
     for (const f of parseLineFields(stripped.text)) out.push({ key: f.key, value: f.value, line: i });
   }
   return out;
@@ -4399,12 +4964,12 @@ function collectInlineFields(fields) {
   const out = {};
   const repeated = /* @__PURE__ */ new Set();
   for (const f of fields) {
-    if (!Object.prototype.hasOwnProperty.call(out, f.key)) {
-      out[f.key] = f.value;
+    if (!hasOwnKey3(out, f.key)) {
+      setOwn(out, f.key, f.value);
       continue;
     }
     if (!repeated.has(f.key)) {
-      out[f.key] = [out[f.key]];
+      setOwn(out, f.key, [out[f.key]]);
       repeated.add(f.key);
     }
     out[f.key].push(f.value);
@@ -4414,116 +4979,18 @@ function collectInlineFields(fields) {
 function addLowercaseAliases(fields) {
   for (const [key, value] of Object.entries(fields)) {
     const lower = key.toLowerCase();
-    if (lower !== key && !(lower in fields)) fields[lower] = value;
+    if (lower !== key && !hasOwnKey3(fields, lower)) setOwn(fields, lower, value);
   }
   return fields;
 }
-function parseInlineFields(body) {
-  return collectInlineFields(scanInlineFields(body));
+function hasOwnKey3(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
 }
-
-// src/model/taskRow.ts
-var TASK_ROW_PROPS = /* @__PURE__ */ new Set([
-  "task.status",
-  "task.checked",
-  "task.done",
-  "task.text",
-  "task.line",
-  "task.level",
-  "task.section",
-  "task.note",
-  "task.tags",
-  "task.parent"
-]);
-function taskProps(task) {
-  return {
-    "task.status": task.status,
-    "task.checked": task.checked,
-    "task.done": task.done,
-    "task.text": task.text,
-    "task.line": task.line,
-    "task.level": task.level,
-    "task.section": task.section,
-    "task.note": task.note,
-    "task.tags": task.tags,
-    "task.parent": task.parent
-  };
+function setOwn(obj, key, value) {
+  Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true });
 }
-function noteProps(note, task) {
-  const props = {
-    "file.name": note.name,
-    "file.path": note.path,
-    "file.folder": note.folder,
-    "file.ext": note.ext,
-    // The union of the note's tags and the task line's own — filtering tasks
-    // by `#urgent` written on the line is the whole reason people tag tasks.
-    "file.tags": [.../* @__PURE__ */ new Set([...note.tags, ...task.tags])],
-    "file.ctime": note.ctime,
-    "file.mtime": note.mtime,
-    "file.size": note.size
-  };
-  if (note.links) Object.assign(props, note.links);
-  return props;
-}
-function makeTaskScope(note, task, formulas = {}, ctx, overlay) {
-  var _a;
-  const base = {
-    ...(_a = note.inline) != null ? _a : {},
-    ...note.frontmatter,
-    ...noteProps(note, task),
-    ...task.fields,
-    ...taskProps(task),
-    ...overlay
-  };
-  const memo = /* @__PURE__ */ new Map();
-  const inProgress = /* @__PURE__ */ new Set();
-  const scope = {
-    get(name) {
-      if (name in base) return base[name];
-      if (name in formulas) {
-        if (memo.has(name)) return memo.get(name);
-        if (inProgress.has(name)) return null;
-        inProgress.add(name);
-        let result = null;
-        try {
-          result = compileExpression(formulas[name]).eval(scope);
-        } catch (e) {
-          result = null;
-        }
-        inProgress.delete(name);
-        memo.set(name, result);
-        return result;
-      }
-      if ((ctx == null ? void 0 : ctx.lookup) && name.includes(".")) return traverseLink(scope, name, ctx.lookup);
-      return void 0;
-    }
-  };
-  return scope;
-}
-function makeTaskRow(note, task, formulas = {}, ctx, overlay) {
-  return {
-    id: task.id,
-    // A task with no text left after metadata stripping would render as a blank
-    // card; fall back to the note name so the card is still identifiable.
-    name: task.text || note.name,
-    note,
-    scope: makeTaskScope(note, task, formulas, ctx, overlay)
-  };
-}
-function buildTaskRows(notes, formulas = {}, ctx, options = {}) {
-  var _a, _b;
-  const includeDone = (_a = options.includeDone) != null ? _a : false;
-  const includeSubtasks = (_b = options.includeSubtasks) != null ? _b : true;
-  const rows = [];
-  for (const note of notes) {
-    if (!note.tasks) continue;
-    for (const task of note.tasks) {
-      if (!includeDone && task.done) continue;
-      if (!includeSubtasks && task.parent !== null) continue;
-      rows.push(makeTaskRow(note, task, formulas, ctx));
-    }
-  }
-  return rows;
+function parseInlineFields(body, opts = {}) {
+  return collectInlineFields(scanInlineFields(body, opts));
 }
 
 // src/query/tasks.ts
@@ -4551,13 +5018,14 @@ var EMOJI_VALUE_EXACT = {
 };
 function emojiSpans(text) {
   const spans = [];
+  const visible = maskCodeSpans(text);
   for (const { emoji, key, kind } of TASK_EMOJI) {
     let from = 0;
     for (; ; ) {
-      const idx = text.indexOf(emoji, from);
+      const idx = visible.indexOf(emoji, from);
       if (idx < 0) break;
       from = idx + emoji.length;
-      const m = EMOJI_VALUE_RE[kind].exec(text.slice(from));
+      const m = EMOJI_VALUE_RE[kind].exec(visible.slice(from));
       if (!m) continue;
       spans.push({ key, emoji, value: m[1], start: idx, end: from + m[0].length });
       break;
@@ -4572,6 +5040,20 @@ var TASK_PRIORITY = [
   { emoji: "\u{1F53D}", value: "low" },
   { emoji: "\u23EC", value: "lowest" }
 ];
+function prioritySpans(text) {
+  const visible = maskCodeSpans(text);
+  const out = [];
+  for (const { emoji, value } of TASK_PRIORITY) {
+    for (let at = visible.indexOf(emoji); at >= 0; at = visible.indexOf(emoji, at + emoji.length)) {
+      out.push({ emoji, value, start: at, end: at + emoji.length });
+    }
+  }
+  return out.sort((a, b) => a.start - b.start);
+}
+function linePriority(text) {
+  const spans = prioritySpans(text);
+  return TASK_PRIORITY.find((p) => spans.some((s) => s.emoji === p.emoji));
+}
 var TASK_STATUS_KEYS = /* @__PURE__ */ new Set(["task.status", "task.checked", "task.done"]);
 function hashTaskText(text) {
   return fnv6(text.trim().toLowerCase().replace(/\s+/g, " "));
@@ -4624,10 +5106,18 @@ function liveTaskHashes(lines) {
   });
   return out;
 }
-function relocateTask(lines, ref) {
+function relocateTask(lines, ref, expectRaw, rendered) {
+  const renderedCount = typeof rendered === "number" ? rendered : void 0;
+  const hadTwin = rendered === true || renderedCount !== void 0 && renderedCount > 1;
   const live = liveTaskHashes(lines);
   const atLine = live.find((t) => t.line === ref.line);
-  if (atLine && atLine.hash === ref.hash) return ref.line;
+  if (atLine && atLine.hash === ref.hash) {
+    const liveCount = live.filter((t) => t.base === atLine.base).length;
+    if ((hadTwin || liveCount > 1) && expectRaw !== void 0 && lines[ref.line] !== expectRaw) return -1;
+    if (renderedCount !== void 0 && liveCount !== renderedCount) return -1;
+    return ref.line;
+  }
+  if (hadTwin) return -1;
   const hits = live.filter((t) => t.hash === ref.hash);
   if (hits.length !== 1) return -1;
   if (live.filter((t) => t.base === hits[0].base).length > 1) return -1;
@@ -4636,13 +5126,14 @@ function relocateTask(lines, ref) {
 function stripTaskMetadata(text) {
   const spans = mergeSpans([
     ...emojiSpans(text).map((s) => ({ start: s.start, end: s.end })),
-    ...scanLineFieldSpans(text).filter((s) => s.wrapper !== "line").map((s) => ({ start: s.start, end: s.end }))
+    ...scanLineFieldSpans(text).filter((s) => s.wrapper !== "line").map((s) => ({ start: s.start, end: s.end })),
+    // A priority emoji carries no value, so the symbol alone is the metadata.
+    ...prioritySpans(text).map((s) => ({ start: s.start, end: s.end }))
   ]);
   let out = text;
   for (let i = spans.length - 1; i >= 0; i--) {
     out = `${out.slice(0, spans[i].start)} ${out.slice(spans[i].end)}`;
   }
-  for (const { emoji } of TASK_PRIORITY) out = out.split(emoji).join(" ");
   out = out.replace(BLOCK_ID_RE, "");
   return out.replace(/\s+/g, " ").trim();
 }
@@ -4659,18 +5150,14 @@ function mergeSpans(spans) {
 function readTaskFields(text) {
   const fields = {};
   for (const f of scanLineFieldSpans(text)) {
-    if (f.wrapper !== "line" && !(f.key in fields)) fields[f.key] = f.value;
+    if (f.wrapper !== "line" && !hasOwnKey3(fields, f.key)) setOwn(fields, f.key, f.value);
   }
   for (const span of emojiSpans(text)) {
-    if (!(span.key in fields)) fields[span.key] = span.value;
+    if (!hasOwnKey3(fields, span.key)) setOwn(fields, span.key, span.value);
   }
-  if (!("priority" in fields)) {
-    for (const { emoji, value } of TASK_PRIORITY) {
-      if (text.includes(emoji)) {
-        fields.priority = value;
-        break;
-      }
-    }
+  if (!hasOwnKey3(fields, "priority")) {
+    const p = linePriority(text);
+    if (p) fields.priority = p.value;
   }
   return addLowercaseAliases(fields);
 }
@@ -4689,13 +5176,14 @@ function indentWidth(indent) {
   return w;
 }
 function parseTasks(body, path, noteName) {
+  var _a;
   const lines = body.split(/\r?\n/);
   const out = [];
   let section = "";
   const stack = [];
   const seen = /* @__PURE__ */ new Map();
   forEachLiveLine(lines, (i, raw, visible) => {
-    var _a;
+    var _a2;
     if (!TASK_RE.test(visible) && !HEADING_RE.test(visible)) return;
     const h = HEADING_RE.exec(raw);
     if (h) {
@@ -4713,7 +5201,7 @@ function parseTasks(body, path, noteName) {
     const rawText = m[3];
     const text = stripTaskMetadata(rawText);
     const base = hashTaskText(text);
-    const ordinal = (_a = seen.get(base)) != null ? _a : 0;
+    const ordinal = (_a2 = seen.get(base)) != null ? _a2 : 0;
     seen.set(base, ordinal + 1);
     out.push({
       id: `${path}::L${i}::${occurrenceHash(base, ordinal)}`,
@@ -4732,6 +5220,10 @@ function parseTasks(body, path, noteName) {
       fields: readTaskFields(rawText)
     });
   });
+  for (const t of out) {
+    t.twinCount = (_a = seen.get(hashTaskText(t.text))) != null ? _a : 1;
+    t.twinned = t.twinCount > 1;
+  }
   return out;
 }
 function valueToText(value) {
@@ -4779,7 +5271,7 @@ function applyTaskWrites(raw, writes) {
     var _a, _b;
     if (!listElement) return plain;
     const current = lookupField(readTaskFields((_b = (_a = TASK_RE.exec(raw)) == null ? void 0 : _a[3]) != null ? _b : ""), plain.key);
-    return current.found ? listElementWrite(current.value, listElement.value, plain) : plain;
+    return current.found ? listElementWrite(current.value, listElement.value, plain, listElement.fromList === true) : plain;
   });
   if (batch.some((w) => w === null)) return { raw, inverse: [], refused: "that value is no longer in its list" };
   for (const write of batch) {
@@ -4790,6 +5282,9 @@ function applyTaskWrites(raw, writes) {
       if (char === null) return { raw, inverse: [], refused: "a checkbox holds a single character" };
       line = setTaskStatusChar(line, char);
       continue;
+    }
+    if (ambiguousFieldSpans(line, write)) {
+      return { raw, inverse: [], refused: `the task has two "${write.key}" fields that differ only by case` };
     }
     line = writeOneField(line, write);
   }
@@ -4836,6 +5331,7 @@ function refuseKey(key) {
   return null;
 }
 function checkTaskWrite(before, after, writes) {
+  var _a, _b;
   const a = TASK_RE.exec(after);
   const b = TASK_RE.exec(before);
   if (!a || !b) return "the result would no longer be a task line";
@@ -4847,11 +5343,15 @@ function checkTaskWrite(before, after, writes) {
     const now = count(after, delim);
     if (now > was || now % 2 !== was % 2) return "the value would open a comment or code span";
   }
-  const written = new Set(writes.map((w) => w.key.toLowerCase()));
+  const written = /* @__PURE__ */ new Set();
+  for (const w of writes) {
+    const edited = (_b = (_a = fieldSpan(b[3], w.key)) == null ? void 0 : _a.key) != null ? _b : w.key;
+    for (const k of [w.key, edited, edited.toLowerCase()]) written.add(k);
+  }
   const fieldsBefore = readTaskFields(b[3]);
   const fieldsAfter = readTaskFields(a[3]);
   for (const key of /* @__PURE__ */ new Set([...Object.keys(fieldsBefore), ...Object.keys(fieldsAfter)])) {
-    if (written.has(key.toLowerCase())) continue;
+    if (written.has(key)) continue;
     if (JSON.stringify(fieldsAfter[key]) !== JSON.stringify(fieldsBefore[key])) {
       return `the value would disturb another field ("${key}")`;
     }
@@ -4867,28 +5367,39 @@ function checkTaskWrite(before, after, writes) {
 function count(s, needle) {
   return s.split(needle).length - 1;
 }
-function spliceTaskLine(data, ref, writes) {
+function spliceTaskLine(data, ref, writes, expectRaw, renderedTwins) {
   const parts = data.split(/(\r?\n)/);
   const lines = [];
   for (let i = 0; i < parts.length; i += 2) lines.push(parts[i]);
-  const idx = relocateTask(lines, ref);
+  const idx = relocateTask(lines, ref, expectRaw, renderedTwins);
   if (idx < 0) return { text: data, inverse: [], status: "notfound" };
   const result = applyTaskWrites(lines[idx], writes);
   if (result.refused) return { text: data, inverse: [], status: "refused", reason: result.refused };
   if (result.raw === lines[idx]) return { text: data, inverse: [], status: "unchanged" };
   parts[idx * 2] = result.raw;
-  return { text: parts.join(""), inverse: result.inverse, status: "written" };
+  return { text: parts.join(""), inverse: result.inverse, status: "written", line: result.raw };
 }
 function lookupField(fields, key) {
+  if (hasOwnKey3(fields, key)) return { found: true, value: fields[key] };
   const target = key.toLowerCase();
   for (const [k, v] of Object.entries(fields)) {
     if (k.toLowerCase() === target) return { found: true, value: v };
   }
   return { found: false };
 }
-function fieldSpan(line, key) {
+function fieldSpans(line, key) {
   const target = key.toLowerCase();
-  return scanLineFieldSpans(line).find((s) => s.wrapper !== "line" && s.key.toLowerCase() === target);
+  return scanLineFieldSpans(line).filter((s) => s.wrapper !== "line" && s.key.toLowerCase() === target);
+}
+function fieldSpan(line, key) {
+  var _a;
+  const spans = fieldSpans(line, key);
+  return (_a = spans.find((s) => s.key === key)) != null ? _a : spans[0];
+}
+function ambiguousFieldSpans(line, write) {
+  const spans = fieldSpans(line, write.key);
+  if (spans.length < 2) return false;
+  return write.remove === true || !spans.some((s) => s.key === write.key);
 }
 function writeOneField(line, write) {
   const key = write.key;
@@ -4926,13 +5437,14 @@ function writeOneField(line, write) {
 }
 function rewriteEmoji(line, key, value) {
   if (key.toLowerCase() === "priority") {
-    for (const { emoji } of TASK_PRIORITY) {
-      if (!line.includes(emoji)) continue;
-      const next = priorityEmojiFor(value);
-      if (!next) return null;
-      return line.split(emoji).join(next);
-    }
-    return null;
+    const current = linePriority(line);
+    if (!current) return null;
+    const next = priorityEmojiFor(value);
+    if (!next) return null;
+    let out = line;
+    const hits = prioritySpans(line).filter((s) => s.emoji === current.emoji);
+    for (let i = hits.length - 1; i >= 0; i--) out = `${out.slice(0, hits[i].start)}${next}${out.slice(hits[i].end)}`;
+    return out;
   }
   const span = emojiSpans(line).find((s) => s.key.toLowerCase() === key.toLowerCase());
   if (!span) return null;
@@ -4942,11 +5454,9 @@ function rewriteEmoji(line, key, value) {
 }
 function removeEmoji(line, key) {
   if (key.toLowerCase() === "priority") {
-    for (const { emoji } of TASK_PRIORITY) {
-      const at = line.indexOf(emoji);
-      if (at >= 0) return cutSpan(line, at, at + emoji.length);
-    }
-    return null;
+    const current = linePriority(line);
+    const hit = current && prioritySpans(line).find((s) => s.emoji === current.emoji);
+    return hit ? cutSpan(line, hit.start, hit.end) : null;
   }
   const span = emojiSpans(line).find((s) => s.key.toLowerCase() === key.toLowerCase());
   return span ? cutSpan(line, span.start, span.end) : null;
@@ -4969,6 +5479,9 @@ function notePathOf(id) {
 }
 function taskRefOf(id) {
   return parseTaskId(sourceRowId(id));
+}
+function isTaskRow(id) {
+  return taskRefOf(id) !== null;
 }
 
 // src/query/filter.ts
@@ -5000,7 +5513,7 @@ function resolveRows(notes, def, extraFilter, options) {
   const opts = options != null ? options : {};
   const formulas = def.formulas;
   const noteScopes = /* @__PURE__ */ new Map();
-  const ctx = opts.linkTraversal ? { lookup: (nameOrPath) => noteScopes.get(linkKey(nameOrPath)) } : void 0;
+  const ctx = opts.linkTraversal ? { lookup: (nameOrPath) => noteScopes.get(linkKey2(nameOrPath)) } : void 0;
   const flattening = !!opts.flatten && opts.flatten.expression.trim().length > 0;
   const origin = /* @__PURE__ */ new Map();
   let rows;
@@ -5035,12 +5548,12 @@ function resolveRows(notes, def, extraFilter, options) {
   }
   return rows;
 }
-function linkKey(nameOrPath) {
+function linkKey2(nameOrPath) {
   return nameOrPath.trim().replace(/\.md$/i, "").toLowerCase();
 }
 function registerScope(note, scope, into) {
-  into.set(linkKey(note.path), scope);
-  into.set(linkKey(note.name), scope);
+  into.set(linkKey2(note.path), scope);
+  into.set(linkKey2(note.name), scope);
 }
 function indexNoteScopes(notes, formulas, ctx, into) {
   for (const note of notes) registerScope(note, makeRow(note, formulas, ctx).scope, into);
@@ -5087,21 +5600,98 @@ function normalizeBaseDefinition(raw) {
   }
   return def;
 }
+function collectExpressionErrors(node) {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  const walk = (n, depth) => {
+    if (n === null || n === void 0 || depth > 64) return;
+    if (typeof n === "string") {
+      if (seen.has(n)) return;
+      seen.add(n);
+      const error = expressionError(n);
+      if (error !== null) out.push({ source: n, error });
+      return;
+    }
+    if (Array.isArray(n)) {
+      for (const child of n) walk(child, depth + 1);
+      return;
+    }
+    if (typeof n === "object") {
+      const o = n;
+      if (Array.isArray(o.and)) walk(o.and, depth + 1);
+      if (Array.isArray(o.or)) walk(o.or, depth + 1);
+      if ("not" in o) walk(o.not, depth + 1);
+    }
+  };
+  walk(node, 0);
+  return out;
+}
 
 // src/query/undo.ts
-function invertWrites(before, writes) {
-  const seen = /* @__PURE__ */ new Set();
-  const inverse = [];
+var own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+function resolveFrontmatterKey(fm, key) {
+  if (own(fm, key)) return key;
+  const lower = key.toLowerCase();
+  const variants = Object.keys(fm).filter((k) => k.toLowerCase() === lower);
+  if (variants.length === 0) return key;
+  return variants.length === 1 ? variants[0] : null;
+}
+function hasInlineKey(inline, key) {
+  if (!inline) return false;
+  const lower = key.toLowerCase();
+  return Object.keys(inline).some((k) => k.toLowerCase() === lower);
+}
+function planFrontmatterWrites(fm, writes, inline, readInline = inline) {
+  const state = { ...fm };
+  const touched = [];
   for (const write of writes) {
-    if (seen.has(write.key)) continue;
-    seen.add(write.key);
-    if (Object.prototype.hasOwnProperty.call(before, write.key)) {
-      inverse.push({ key: write.key, value: cloneValue(before[write.key]) });
+    let key = write.key;
+    if (write.expect) {
+      const present = own(state, key);
+      const holds = "absent" in write.expect ? !present : present && sameFieldValue(state[key], write.expect.value);
+      if (!holds) {
+        return {
+          status: "refused",
+          reason: `"${key}" was changed after that edit, and undoing it would overwrite the newer value`
+        };
+      }
     } else {
-      inverse.push({ key: write.key, remove: true });
+      const resolved = resolveFrontmatterKey(state, key);
+      if (!own(state, key) && readInline !== void 0 && own(readInline, key) && resolved !== key) {
+        return {
+          status: "refused",
+          reason: `"${key}" is read from an inline field in the note's body (${key}:: \u2026), not from the frontmatter. Edit it there`
+        };
+      }
+      if (resolved === null) {
+        return { status: "refused", reason: `it has several properties named like "${key}" that differ only by case` };
+      }
+      key = resolved;
+      if (!own(state, key) && hasInlineKey(inline, key)) {
+        return {
+          status: "refused",
+          reason: `"${key}" is an inline field in the note's body (${key}:: \u2026). Edit it there: a frontmatter "${key}" would hide the body value`
+        };
+      }
     }
+    const next = resolveListElement(state[key], { ...write, key });
+    if (next === null) return { status: "refused", reason: "that value is no longer in its list" };
+    if (!touched.includes(key)) touched.push(key);
+    if (next.remove) delete state[key];
+    else state[key] = next.value;
   }
-  return inverse;
+  const apply = [];
+  const inverse = [];
+  for (const key of touched) {
+    const had = own(fm, key);
+    const has = own(state, key);
+    if (had === has && (!had || sameFieldValue(fm[key], state[key]))) continue;
+    apply.push(has ? { key, value: state[key] } : { key, remove: true });
+    const expect = has ? { value: cloneValue(state[key]) } : { absent: true };
+    inverse.push(had ? { key, value: cloneValue(fm[key]), expect } : { key, remove: true, expect });
+  }
+  if (apply.length === 0) return { status: "unchanged" };
+  return { status: "write", apply, inverse };
 }
 function cloneValue(value) {
   if (value === null || typeof value !== "object") return value;
@@ -5116,6 +5706,10 @@ var UndoBatch = class {
   constructor(label) {
     this.label = label;
     this.notes = [];
+    /** Task row id → the line as this batch's last write to it left it. A
+     * second write to the same task in one batch (two FLATTEN copies of it)
+     * must compare against THAT line, not the one the view rendered. */
+    this.taskLines = /* @__PURE__ */ new Map();
   }
 };
 var UndoManager = class {
@@ -5129,7 +5723,9 @@ var UndoManager = class {
   }
   /** Push the batch as a single entry, keeping it only if it captured a note. */
   commitBatch(batch) {
-    if (batch.notes.length > 0) this.push({ label: batch.label, notes: [...batch.notes] });
+    if (batch.notes.length > 0 || batch.restore) {
+      this.push({ label: batch.label, notes: [...batch.notes], restore: batch.restore });
+    }
   }
   /**
    * Record the inverse of a just-applied write. No-op for an empty inverse. With
@@ -5200,42 +5796,125 @@ async function loadBaseDefinition(app, path) {
     return null;
   }
 }
+function mapWritableKeys(writes, formulas, fm) {
+  const out = [];
+  for (const w of writes) {
+    if (w.expect || w.key === TASK_LINE_SWAP) {
+      out.push(w);
+      continue;
+    }
+    const key = writableFieldKey(w.key, formulas, fm);
+    if (key === null) return w.key;
+    out.push(key === w.key ? w : { ...w, key });
+  }
+  return out;
+}
+function mapTaskWriteKeys(writes, formulas, taskFields) {
+  const out = [];
+  for (const w of writes) {
+    if (w.expect || w.key === TASK_LINE_SWAP) {
+      out.push(w);
+      continue;
+    }
+    const res = taskWriteKey(w.key, formulas, taskFields);
+    if ("refused" in res) return res.refused;
+    out.push(res.key === w.key ? w : { ...w, key: res.key });
+  }
+  return out;
+}
+function computedReason(name) {
+  return `"${name}" is a formula or computed field, so there is no property to write`;
+}
+function refuse(opts, name, reason, message) {
+  if (opts == null ? void 0 : opts.onRefuse) opts.onRefuse(name, reason);
+  else new import_obsidian2.Notice(message);
+}
+var RefusalLog = class {
+  constructor() {
+    this.items = [];
+    this.collect = (name, reason) => {
+      this.items.push({ name, reason });
+    };
+  }
+  get count() {
+    return this.items.length;
+  }
+  /** Show the summary notice (nothing when there were no refusals). `noun` is
+   * plural ("cards"); the count is prefixed. */
+  report(noun) {
+    if (this.items.length === 0) return;
+    const first = this.items[0];
+    const more = this.items.length > 1 ? ` (and ${this.items.length - 1} more)` : "";
+    new import_obsidian2.Notice(
+      `Bases Power Pack: ${this.items.length} ${noun} couldn't be changed. "${first.name}": ${first.reason}${more}.`,
+      8e3
+    );
+  }
+};
 async function writeRowProperty(plugin, path, key, value, remove = false, opts) {
   return writeRowProperties(plugin, path, [{ key, value, remove }], opts);
 }
 async function writeRowProperties(plugin, path, writes, opts) {
-  var _a;
-  const app = plugin.app;
+  var _a, _b, _c;
   if (writes.length === 0) return false;
+  const token = (_b = opts == null ? void 0 : opts.mutation) != null ? _b : (_a = opts == null ? void 0 : opts.batch) == null ? void 0 : _a.mutation;
+  return plugin.mutate((_c = opts == null ? void 0 : opts.label) != null ? _c : "Edit", (held) => writeRowPropertiesHeld(plugin, path, writes, { ...opts, mutation: held }), token);
+}
+async function writeRowPropertiesHeld(plugin, path, writes, opts) {
+  var _a, _b, _c;
+  const app = plugin.app;
+  const formulas = (_a = opts.formulas) != null ? _a : {};
   const taskRef = taskRefOf(path);
-  if (taskRef) return writeTaskLine(plugin, path, taskRef, writes, opts);
+  if (taskRef) {
+    const mapped = mapTaskWriteKeys(writes, formulas, (_b = opts.taskFields) != null ? _b : {});
+    if (typeof mapped === "string") {
+      refuse(opts, taskRef.path, mapped, `Bases Power Pack: didn't change the task in "${taskRef.path}": ${mapped}.`);
+      return false;
+    }
+    return writeTaskLine(plugin, path, taskRef, mapped, opts);
+  }
   const file = app.vault.getAbstractFileByPath(notePathOf(path));
-  if (!(file instanceof import_obsidian2.TFile)) return false;
+  if (!(file instanceof import_obsidian2.TFile)) {
+    const name = notePathOf(path);
+    refuse(opts, name, "it was renamed or deleted", `Bases Power Pack: couldn't find "${name}" any more (renamed or deleted). Nothing was changed.`);
+    return false;
+  }
   let inverse = [];
-  let stale = false;
+  let refused = null;
+  let changed = false;
   try {
+    const inline = (opts == null ? void 0 : opts.inlineCheck) !== false && writes.some((w) => !w.expect) ? await liveInlineFields(plugin, file) : void 0;
+    if (inline === "unreadable") {
+      const reason = "its text couldn't be read, so it can't be checked for an inline field of that name";
+      refuse(opts, file.basename, reason, `Bases Power Pack: didn't change "${file.basename}": ${reason}. Try again.`);
+      return false;
+    }
     await app.fileManager.processFrontMatter(file, (frontmatter) => {
       const target = frontmatter;
-      const resolved = [];
-      for (const write of writes) {
-        const next = resolveListElement(target[write.key], write);
-        if (next === null) {
-          stale = true;
-          return;
-        }
-        resolved.push(next);
+      const mapped = mapWritableKeys(writes, formulas, target);
+      if (typeof mapped === "string") {
+        refused = computedReason(mapped);
+        return;
       }
-      inverse = invertWrites(target, resolved);
-      for (const write of resolved) {
+      const plan = planFrontmatterWrites(target, mapped, inline == null ? void 0 : inline.shadow, inline == null ? void 0 : inline.read);
+      if (plan.status === "refused") {
+        refused = plan.reason;
+        return;
+      }
+      if (plan.status === "unchanged") return;
+      inverse = plan.inverse;
+      changed = true;
+      for (const write of plan.apply) {
         if (write.remove) delete target[write.key];
         else target[write.key] = write.value;
       }
     });
-    if (stale) {
-      new import_obsidian2.Notice(`Bases Power Pack: didn't change "${file.basename}": that value is no longer in its list.`);
+    if (refused !== null) {
+      refuse(opts, file.basename, refused, `Bases Power Pack: didn't change "${file.basename}": ${refused}.`);
       return false;
     }
-    if ((opts == null ? void 0 : opts.record) !== false) plugin.undo.record((_a = opts == null ? void 0 : opts.label) != null ? _a : "Edit", path, inverse, opts == null ? void 0 : opts.batch);
+    if (!changed) return true;
+    if ((opts == null ? void 0 : opts.record) !== false) plugin.undo.record((_c = opts == null ? void 0 : opts.label) != null ? _c : "Edit", path, inverse, opts == null ? void 0 : opts.batch);
     plugin.patchNote(file);
     return true;
   } catch (error) {
@@ -5243,23 +5922,45 @@ async function writeRowProperties(plugin, path, writes, opts) {
     return false;
   }
 }
+async function liveInlineFields(plugin, file) {
+  const s = plugin.settings;
+  if (!s.isPro || !s.inlineFields) return void 0;
+  const indexed = plugin.bodyIndex.get(file.path);
+  if (indexed) return { shadow: indexed.noteInline, read: indexed.inline };
+  let text;
+  try {
+    text = await plugin.app.vault.cachedRead(file);
+  } catch (e) {
+    return "unreadable";
+  }
+  return { shadow: parseInlineFields(text, { skipTaskLines: true }), read: parseInlineFields(text) };
+}
 async function writeTaskLine(plugin, rowId, ref, writes, opts) {
-  var _a;
+  var _a, _b, _c, _d;
   const app = plugin.app;
   const file = app.vault.getAbstractFileByPath(ref.path);
-  if (!(file instanceof import_obsidian2.TFile)) return false;
+  if (!(file instanceof import_obsidian2.TFile)) {
+    refuse(opts, ref.path, "it was renamed or deleted", `Bases Power Pack: couldn't find "${ref.path}" any more (renamed or deleted). Nothing was changed.`);
+    return false;
+  }
   let inverse = [];
   let applied = false;
+  let unchanged = false;
   let missing = false;
   let refused = null;
+  let written;
+  const lineKey = `${ref.path}::L${ref.line}::${ref.hash}`;
+  const expectRaw = (_b = (_a = opts == null ? void 0 : opts.batch) == null ? void 0 : _a.taskLines.get(lineKey)) != null ? _b : opts == null ? void 0 : opts.expectRaw;
   try {
     await app.vault.process(file, (data) => {
       var _a2;
-      const result = spliceTaskLine(data, ref, writes);
+      const result = spliceTaskLine(data, ref, writes, expectRaw, opts == null ? void 0 : opts.renderedTwins);
       if (result.status === "notfound") missing = true;
       if (result.status === "refused") refused = (_a2 = result.reason) != null ? _a2 : "it couldn't be written safely";
+      if (result.status === "unchanged") unchanged = true;
       if (result.status !== "written") return data;
       inverse = result.inverse;
+      written = result.line;
       applied = true;
       return result.text;
     });
@@ -5268,17 +5969,22 @@ async function writeTaskLine(plugin, rowId, ref, writes, opts) {
     return false;
   }
   if (missing) {
-    new import_obsidian2.Notice(
+    refuse(
+      opts,
+      file.basename,
+      "the task was moved, edited, or has an identical twin",
       `Bases Power Pack: couldn't find that task in "${file.basename}" any more \u2014 it was moved, edited, or has an identical twin. Nothing was changed.`
     );
     return false;
   }
   if (refused !== null) {
-    new import_obsidian2.Notice(`Bases Power Pack: didn't change the task in "${file.basename}": ${refused}.`);
+    refuse(opts, file.basename, refused, `Bases Power Pack: didn't change the task in "${file.basename}": ${refused}.`);
     return false;
   }
+  if (unchanged) return true;
   if (!applied) return false;
-  if ((opts == null ? void 0 : opts.record) !== false) plugin.undo.record((_a = opts == null ? void 0 : opts.label) != null ? _a : "Edit", rowId, inverse, opts == null ? void 0 : opts.batch);
+  if (written !== void 0) (_c = opts == null ? void 0 : opts.batch) == null ? void 0 : _c.taskLines.set(lineKey, written);
+  if ((opts == null ? void 0 : opts.record) !== false) plugin.undo.record((_d = opts == null ? void 0 : opts.label) != null ? _d : "Edit", rowId, inverse, opts == null ? void 0 : opts.batch);
   plugin.patchNote(file);
   return true;
 }
@@ -5289,7 +5995,25 @@ async function writeRowFields(plugin, row, writes, opts) {
     noticeFlattenRefused((_b = (_a = row.flatten) == null ? void 0 : _a.binding) != null ? _b : "", 1);
     return false;
   }
-  return writeRowProperties(plugin, row.id, marked, opts);
+  return writeMarkedRowFields(plugin, row, marked, opts);
+}
+async function writeMarkedRowFields(plugin, row, marked, opts) {
+  var _a;
+  if (marked.length === 0) return false;
+  const inherited = inheritedListRefusal(row, marked);
+  if (inherited) {
+    refuse(opts, row.name, inherited, `Bases Power Pack: didn't change "${row.name}": ${inherited}.`);
+    return false;
+  }
+  const task = taskItemOf(row);
+  return writeRowProperties(plugin, row.id, marked, {
+    ...opts,
+    expectRaw: task == null ? void 0 : task.raw,
+    renderedTwins: (_a = task == null ? void 0 : task.twinCount) != null ? _a : task == null ? void 0 : task.twinned,
+    taskFields: task == null ? void 0 : task.fields,
+    // A row resolved without inline fields was rendered from frontmatter alone.
+    inlineCheck: row.note.inline !== void 0
+  });
 }
 function noticeFlattenRefused(binding, count2) {
   const what = count2 === 1 ? "This card holds" : `${count2} cards hold`;
@@ -5315,12 +6039,30 @@ function uniqueNotePath(app, stem) {
   }
   return path;
 }
-async function createSeededNote(plugin, folder, key, value, titleHint, extra) {
+async function createSeededNote(plugin, folder, key, value, titleHint, extra, body) {
   const app = plugin.app;
   const cleanFolder = folder.trim().replace(/^[/\\]+|[/\\]+$/g, "");
   const stem = `${cleanFolder ? `${cleanFolder}/` : ""}${titleHint}`;
   const path = uniqueNotePath(app, stem);
   await ensureParentFolders(app, path);
+  if (body !== void 0) {
+    const created = await app.vault.create(path, `# ${titleHint}
+
+${body}
+`);
+    if (extra && Object.keys(extra).length > 0) {
+      try {
+        await app.fileManager.processFrontMatter(created, (frontmatter) => {
+          Object.assign(frontmatter, extra);
+        });
+      } catch (error) {
+        new import_obsidian2.Notice(`Bases Power Pack: created the note but couldn't set its template fields (${String(error)}).`);
+      }
+    }
+    plugin.patchNote(created);
+    await app.workspace.getLeaf("tab").openFile(created);
+    return created;
+  }
   const file = await app.vault.create(path, `# ${titleHint}
 `);
   let seeded = true;
@@ -5349,7 +6091,10 @@ function enrichNotes(app, plugin, notes) {
     const entry = wantsBody ? plugin.bodyIndex.get(note.path) : void 0;
     const next = { ...note };
     if (entry) {
-      if (s.inlineFields) next.inline = entry.inline;
+      if (s.inlineFields) {
+        next.inline = entry.inline;
+        next.noteInline = entry.noteInline;
+      }
       next.tasks = entry.tasks;
     }
     if (graph) next.links = linkProps(note.path, graph);
@@ -5357,7 +6102,7 @@ function enrichNotes(app, plugin, notes) {
   });
 }
 async function resolveViewRows(app, plugin) {
-  var _a;
+  var _a, _b;
   const s = plugin.settings;
   if (!s.isPro) {
     const empty = emptyBaseDefinition();
@@ -5381,6 +6126,30 @@ async function resolveViewRows(app, plugin) {
       filterLabel = sf.name;
     }
   }
+  for (const { source, error } of collectExpressionErrors(def.filters)) {
+    plugin.noticeBrokenExpression(`the base "${s.activeBasePath}" filter`, source, error);
+  }
+  if (filterLabel !== null) {
+    for (const { source, error } of collectExpressionErrors(extra)) {
+      plugin.noticeBrokenExpression(`the saved filter "${filterLabel}"`, source, error);
+    }
+  }
+  if (s.flattenExpression.trim()) {
+    const error = expressionError(s.flattenExpression);
+    if (error !== null) plugin.noticeBrokenExpression("the FLATTEN expression", s.flattenExpression, error);
+  }
+  for (const [name, source] of Object.entries((_b = def.formulas) != null ? _b : {})) {
+    if (typeof source !== "string") continue;
+    const error = expressionError(source);
+    if (error !== null) plugin.noticeBrokenExpression(`the base "${s.activeBasePath}" formula "${name}"`, source, error, "so it has no value");
+  }
+  for (const rule of s.colorRules) {
+    const source = rule.expression.trim();
+    if (!source) continue;
+    const error = expressionError(source);
+    if (error !== null) plugin.noticeBrokenExpression(`the color rule "${rule.label || rule.color || source}"`, source, error, "so it never applies");
+  }
+  plugin.noticeBodyReadFailures();
   const rows = resolveRows(notes, def, extra, {
     source: s.rowSource,
     taskOptions: { includeDone: s.taskIncludeDone, includeSubtasks: s.taskIncludeSubtasks },
@@ -5615,7 +6384,15 @@ function coverImageSrc(env, row, prop) {
   const file = env.app.metadataCache.getFirstLinkpathDest(ref.ref, notePathOf(row.id));
   return file ? env.app.vault.getResourcePath(file) : null;
 }
-function editFieldViaModal(env, row, field, after) {
+function isComputedField(field, formulas, row) {
+  var _a;
+  return fieldIsComputed(field, formulas, row == null ? void 0 : row.note.frontmatter, row ? (_a = taskItemOf(row)) == null ? void 0 : _a.fields : void 0);
+}
+function editFieldViaModal(env, row, field, after, formulas) {
+  if (isComputedField(field, formulas, row)) {
+    new import_obsidian4.Notice(`"${field}" is a computed/formula field \u2014 edit it at its source, not from a card.`);
+    return;
+  }
   const previous = row.scope.get(field);
   new PromptModal(env.app, {
     title: `Edit "${field}"`,
@@ -5623,7 +6400,7 @@ function editFieldViaModal(env, row, field, after) {
     placeholder: field,
     onSubmit: (v) => {
       const { value, remove } = coerceFieldInput(field, v, previous);
-      void writeRowFields(env.plugin, row, [{ key: field, value, remove }], { label: `Edit "${field}"` }).then(after);
+      void writeRowFields(env.plugin, row, [{ key: field, value, remove }], { label: `Edit "${field}"`, formulas }).then(after);
     }
   }).open();
 }
@@ -5662,17 +6439,17 @@ function confirmDeleteNote(env, row, after) {
     }
   }).open();
 }
-function addCommonRowMenuItems(env, menu, row, fields, after) {
+function addCommonRowMenuItems(env, menu, row, fields, after, formulas) {
   menu.addItem((i) => i.setTitle("Open").setIcon("file").onClick(() => openRow(env, row)));
   menu.addItem(
     (i) => i.setTitle("Open to the right").setIcon("separator-vertical").onClick(() => openRowToRight(env, row))
   );
-  const editable = fields.filter((field) => !COMPUTED_FILE_PROPS.has(field));
+  const editable = fields.filter((field) => !isComputedField(field, formulas, row));
   if (editable.length > 0) {
     menu.addSeparator();
     for (const field of editable) {
       menu.addItem(
-        (i) => i.setTitle(`Edit ${field}\u2026`).setIcon("pencil").onClick(() => editFieldViaModal(env, row, field, after))
+        (i) => i.setTitle(`Edit ${field}\u2026`).setIcon("pencil").onClick(() => editFieldViaModal(env, row, field, after, formulas))
       );
     }
   }
@@ -5764,6 +6541,10 @@ var PowerPackView = class extends import_obsidian5.ItemView {
      * bucket, and the panel should reflect that). null = no panel open. */
     this.drillResolver = null;
     this.drillEl = null;
+    /** The formulas of the base THIS view last rendered. Every menu and write of
+     * the view decides "is this a formula?" against them, never against whatever
+     * view happened to resolve last (see {@link resolveView}). */
+    this.viewFormulas = {};
     this.plugin = plugin;
     this.scheduleRender = (0, import_obsidian5.debounce)(() => {
       if (this.suppressAutoRender) {
@@ -5784,6 +6565,8 @@ var PowerPackView = class extends import_obsidian5.ItemView {
       this.renderErrorState(this.contentEl, String(error));
     }
     this.registerEvent(this.app.metadataCache.on("changed", () => this.scheduleRender()));
+    this.registerEvent(this.app.vault.on("delete", () => this.scheduleRender()));
+    this.registerEvent(this.app.vault.on("rename", () => this.scheduleRender()));
   }
   async onClose() {
     this.scheduleRender.cancel();
@@ -5844,6 +6627,13 @@ var PowerPackView = class extends import_obsidian5.ItemView {
   isStale(token) {
     return token !== this.renderToken;
   }
+  /** Resolve this view's rows, remembering their formulas for its edit paths. */
+  async resolveView() {
+    var _a;
+    const resolved = await this.plugin.getResolvedView();
+    this.viewFormulas = (_a = resolved.def.formulas) != null ? _a : {};
+    return resolved;
+  }
   /** The narrow env passed to the shared {@link rowActions} helpers. */
   get rowEnv() {
     return { app: this.app, plugin: this.plugin };
@@ -5861,10 +6651,10 @@ var PowerPackView = class extends import_obsidian5.ItemView {
     return coverImageSrc(this.rowEnv, row, prop);
   }
   addCommonRowMenuItems(menu, row, fields, after) {
-    addCommonRowMenuItems(this.rowEnv, menu, row, fields, after);
+    addCommonRowMenuItems(this.rowEnv, menu, row, fields, after, this.viewFormulas);
   }
   editFieldViaModal(row, field, after) {
-    editFieldViaModal(this.rowEnv, row, field, after);
+    editFieldViaModal(this.rowEnv, row, field, after, this.viewFormulas);
   }
   renameNote(row, after) {
     renameNote(this.rowEnv, row, after);
@@ -6317,7 +7107,14 @@ function buildQuickAddTitle(columnName, now = /* @__PURE__ */ new Date()) {
   const dd = String(now.getDate()).padStart(2, "0");
   const hh = String(now.getHours()).padStart(2, "0");
   const mi = String(now.getMinutes()).padStart(2, "0");
-  return `New ${columnName} ${yyyy}-${mm}-${dd} ${hh}-${mi}`;
+  return `New ${safeTitlePart(columnName)} ${yyyy}-${mm}-${dd} ${hh}-${mi}`;
+}
+function safeTitlePart(value) {
+  const cleaned = value.replace(/[\\/:*?"<>|#^[\]]/g, " ").replace(/\s+/g, " ").trim();
+  return cleaned.replace(/^[.\s]+/, "") || "card";
+}
+function quickAddTaskLine(title = "New task") {
+  return `- [ ] ${title}`;
 }
 
 // src/query/automation.ts
@@ -6869,6 +7666,12 @@ var KanbanBoard = class {
   get canColumnChrome() {
     return this.host.capabilities.canColumnChrome;
   }
+  /** The cards are checkbox lines (task rows), not whole notes. */
+  get isTaskBoard() {
+    if (this.input.rows.some((r) => isTaskRow(r.id))) return true;
+    const s = this.plugin.settings;
+    return this.input.showControls && s.isPro && s.rowSource === "tasks";
+  }
   /** Open the plugin's settings tab — the empty-state "Choose another property" CTA. */
   openSettings() {
     var _a, _b;
@@ -7376,7 +8179,7 @@ var KanbanBoard = class {
    * variant shares the same click-to-edit wiring.
    */
   renderEditableField(card, row, field, display, ctx) {
-    if (this.isComputedField(this.input.formulas, field)) {
+    if (this.isComputedField(this.input.formulas, field, row)) {
       this.renderFieldContent(card.createDiv({ cls: "bpp-card-meta" }), row, field, display, ctx);
       return;
     }
@@ -7472,7 +8275,7 @@ var KanbanBoard = class {
         return;
       }
       const { value, remove } = coerceFieldInput(field, input.value, previous);
-      await writeRowFields(this.plugin, row, [{ key: field, value, remove }], { label: `Edit "${field}"` });
+      await writeRowFields(this.plugin, row, [{ key: field, value, remove }], { formulas: this.input.formulas, label: `Edit "${field}"` });
       this.host.requestRender();
     };
     input.addEventListener("click", (event) => event.stopPropagation());
@@ -7545,7 +8348,7 @@ var KanbanBoard = class {
         menu.addSeparator();
       }
     }
-    addCommonRowMenuItems(this.host.rowEnv, menu, row, this.plugin.settings.kanbanCardFields, after);
+    addCommonRowMenuItems(this.host.rowEnv, menu, row, this.plugin.settings.kanbanCardFields, after, this.input.formulas);
     showMenuAtAnchor(menu, anchor);
   }
   /** Nudge a card one slot up (-1) or down (+1) within its cell's hand-order — the
@@ -7623,27 +8426,52 @@ var KanbanBoard = class {
       onSubmit: (next) => void this.applyColumnRename(groupBy, columnName, next.trim())
     }).open();
   }
-  /** Rewrite the group property from `from` to `to` on every note in that column,
+  /** Rewrite the group property from `from` to `to` on every card in that column,
    * confirming first when the rename would touch more than a few notes. */
   applyColumnRename(groupBy, from, to) {
-    var _a;
+    var _a, _b, _c;
     if (!to || to === from) return;
     const key = groupBy || "status";
-    const boardRows = (_a = this.lastColumnRows.get(from)) != null ? _a : [];
-    const targets = [...new Map(boardRows.map((r) => [r.note.path, r.note])).values()].filter(
-      (n) => toStr(n.frontmatter[key]) === from
-    );
-    if (boardRows.length > 0 && targets.length === 0) {
+    if (this.isComputedField(this.input.formulas, key, this.input.rows.filter((r) => toStr(r.scope.get(key)) === from))) {
       new import_obsidian6.Notice(`"${key}" is a formula or computed field \u2014 rename the value at its source, not from the board.`);
       return;
     }
-    const vaultWide = this.plugin.getNotesSnapshot().filter((n) => toStr(n.frontmatter[key]) === from).length;
+    const boardRows = (_a = this.lastColumnRows.get(from)) != null ? _a : [];
+    const targets = [];
+    const seenNotes = /* @__PURE__ */ new Set();
+    let notStored = 0;
+    for (const row of boardRows) {
+      const perRow = isTaskRow(row.id) || ((_b = row.flatten) == null ? void 0 : _b.binding) === key;
+      if (!perRow) {
+        if (seenNotes.has(row.note.path)) continue;
+        seenNotes.add(row.note.path);
+        const stored = lookupFieldCI(row.note.frontmatter, (_c = writableFieldKey(key, this.input.formulas, row.note.frontmatter)) != null ? _c : key);
+        if (!stored.found || toStr(stored.value) !== from) {
+          notStored++;
+          continue;
+        }
+      }
+      targets.push(row);
+    }
+    if (boardRows.length > 0 && targets.length === 0) {
+      new import_obsidian6.Notice(
+        `No card in "${from}" stores "${key}: ${from}" in its frontmatter (it may come from an inline field or the note's tasks), so there is nothing to rename here.`
+      );
+      return;
+    }
+    const taskBoard = targets.some((r) => isTaskRow(r.id));
+    const vaultWide = taskBoard ? 0 : this.plugin.getNotesSnapshot().filter((n) => {
+      var _a2;
+      const v = lookupFieldCI(n.frontmatter, (_a2 = writableFieldKey(key, this.input.formulas, n.frontmatter)) != null ? _a2 : key);
+      return v.found && (toStr(v.value) === from || Array.isArray(v.value) && v.value.some((e) => toStr(e) === from));
+    }).length;
     const excluded = Math.max(0, vaultWide - targets.length);
-    const run = () => void this.doColumnRename(groupBy, key, from, to, targets);
+    const run = () => void this.doColumnRename(groupBy, key, from, to, targets, notStored);
+    const unit = taskBoard ? "card" : "note";
     if (targets.length > 5 || excluded > 0) {
       new ConfirmModal(this.plugin.app, {
         title: "Rename column?",
-        body: `This rewrites "${key}: ${from}" \u2192 "${to}" on ${targets.length} note${targets.length === 1 ? "" : "s"} in this board.` + (excluded > 0 ? ` ${excluded} matching note${excluded === 1 ? "" : "s"} outside the current base/filter ${excluded === 1 ? "is" : "are"} left unchanged.` : ""),
+        body: `This rewrites "${key}: ${from}" \u2192 "${to}" on ${targets.length} ${unit}${targets.length === 1 ? "" : "s"} in this board.` + (excluded > 0 ? ` ${excluded} matching note${excluded === 1 ? "" : "s"} outside the current base/filter ${excluded === 1 ? "is" : "are"} left unchanged.` : ""),
         cta: "Rename",
         onConfirm: run
       }).open();
@@ -7651,32 +8479,27 @@ var KanbanBoard = class {
       run();
     }
   }
-  async doColumnRename(groupBy, key, from, to, targets) {
-    let ok = 0;
-    const batch = this.plugin.undo.beginBatch(`Rename column "${from}" \u2192 "${to}"`);
-    for (const note of targets) {
-      if (await writeRowProperties(this.plugin, note.path, [{ key, value: to }], { batch })) ok++;
-    }
-    this.plugin.undo.commitBatch(batch);
-    const overrides = this.plugin.settings.kanbanColorOverrides;
-    if (overrides[from] !== void 0) {
-      overrides[to] = overrides[from];
-      delete overrides[from];
-    }
-    const order = this.plugin.settings.kanbanColumnOrder[groupBy];
-    if (order) this.plugin.settings.kanbanColumnOrder[groupBy] = order.map((n) => n === from ? to : n);
-    const wip = this.plugin.settings.kanbanWipLimits;
-    if (wip[from] !== void 0) {
-      wip[to] = wip[from];
-      delete wip[from];
-    }
-    const collapsed = this.plugin.settings.kanbanCollapsedColumns;
-    if (collapsed[from] !== void 0) {
-      collapsed[to] = collapsed[from];
-      delete collapsed[from];
-    }
+  async doColumnRename(groupBy, key, from, to, targets, notStored) {
+    const log = new RefusalLog();
+    const ok = await this.plugin.runBatch(`Rename column "${from}" \u2192 "${to}"`, async (batch) => {
+      let written = 0;
+      for (const row of targets) {
+        if (await writeRowFields(this.plugin, row, [{ key, value: to }], { formulas: this.input.formulas, batch, onRefuse: log.collect })) written++;
+      }
+      if (written > 0 || targets.length === 0) {
+        const record = renameColumnSettings(this.plugin.settings, groupBy, from, to);
+        batch.restore = async (outcome) => {
+          if (undoColumnRename(this.plugin.settings, record, outcome)) {
+            await this.plugin.saveSettings({ invalidateResolved: false });
+          }
+        };
+      }
+      return written;
+    });
     await this.plugin.saveSettings();
-    new import_obsidian6.Notice(`Renamed "${from}" \u2192 "${to}" on ${ok} note${ok === 1 ? "" : "s"}.`);
+    log.report("cards");
+    const skipped = notStored > 0 ? ` ${notStored} card${notStored === 1 ? "" : "s"} whose value isn't stored in frontmatter ${notStored === 1 ? "was" : "were"} left as ${notStored === 1 ? "it was" : "they were"}.` : "";
+    new import_obsidian6.Notice(`Renamed "${from}" \u2192 "${to}" on ${ok} card${ok === 1 ? "" : "s"}.${skipped}`);
     this.host.requestRender();
   }
   // ---- bulk edit ------------------------------------------------------------
@@ -7690,26 +8513,26 @@ var KanbanBoard = class {
     new BulkEditModal(this.plugin.app, rows.length, (prop, op, value) => void this.applyBulk(rows, prop, op, value)).open();
   }
   async applyBulk(rows, prop, op, value) {
-    if (COMPUTED_FILE_PROPS.has(prop) || Object.prototype.hasOwnProperty.call(this.input.formulas, prop)) {
+    if (this.isComputedField(this.input.formulas, prop, rows)) {
       new import_obsidian6.Notice(`"${prop}" is a computed/formula field \u2014 edit it at its source, not in bulk.`);
       return;
     }
     let ok = 0;
     let skipped = 0;
-    const batch = this.plugin.undo.beginBatch(
-      `Bulk ${op} "${prop}" on ${rows.length} note${rows.length === 1 ? "" : "s"}`
-    );
-    for (const row of rows) {
-      const write = op === "clear" ? { key: prop, remove: true } : op === "toggle" ? { key: prop, value: !toBool(row.scope.get(prop)) } : { key: prop, value: coerceLiteral(value) };
-      const safe = flattenElementWrites(row, [write]);
-      if (!safe) {
-        skipped++;
-        continue;
+    const log = new RefusalLog();
+    await this.plugin.runBatch(`Bulk ${op} "${prop}" on ${rows.length} note${rows.length === 1 ? "" : "s"}`, async (batch) => {
+      for (const row of rows) {
+        const write = op === "clear" ? { key: prop, remove: true } : op === "toggle" ? { key: prop, value: !toBool(row.scope.get(prop)) } : { key: prop, value: coerceLiteral(value) };
+        const safe = flattenElementWrites(row, [write]);
+        if (!safe) {
+          skipped++;
+          continue;
+        }
+        if (await writeMarkedRowFields(this.plugin, row, safe, { formulas: this.input.formulas, batch, onRefuse: log.collect })) ok++;
       }
-      if (await writeRowProperties(this.plugin, row.id, safe, { batch })) ok++;
-    }
-    this.plugin.undo.commitBatch(batch);
+    });
     if (skipped > 0) noticeFlattenRefused(prop, skipped);
+    log.report("cards");
     new import_obsidian6.Notice(`Updated "${prop}" on ${ok} note${ok === 1 ? "" : "s"}.`);
     this.host.requestRender();
   }
@@ -7874,11 +8697,11 @@ var KanbanBoard = class {
     const crossColumn = toStr(row.scope.get(key)) !== columnName;
     const crossLane = laneProp !== null && laneKeyOf(row, laneProp) !== laneKey;
     if (!crossColumn && !crossLane) return;
-    if (crossColumn && this.isComputedField(this.input.formulas, key)) {
+    if (crossColumn && this.isComputedField(this.input.formulas, key, row)) {
       new import_obsidian6.Notice(`"${key}" is a computed/formula field \u2014 cards grouped by it can't be moved here.`);
       return;
     }
-    if (crossLane && laneProp !== null && this.isComputedField(this.input.formulas, laneProp)) {
+    if (crossLane && laneProp !== null && this.isComputedField(this.input.formulas, laneProp, row)) {
       new import_obsidian6.Notice(`"${laneProp}" is a computed/formula field \u2014 cards can't be moved across swimlanes here.`);
       return;
     }
@@ -7908,7 +8731,7 @@ var KanbanBoard = class {
       return;
     }
     const automationWrites = crossColumn ? writes.length - 1 - (crossLane ? 1 : 0) : 0;
-    const ok = await writeRowProperties(this.plugin, row.id, safe, { label: `Move to "${columnName}"` });
+    const ok = await writeMarkedRowFields(this.plugin, row, safe, { formulas: this.input.formulas, label: `Move to "${columnName}"` });
     if (ok && automationWrites > 0) {
       new import_obsidian6.Notice(`Moved to "${columnName}" \xB7 ${automationWrites} automation write${automationWrites === 1 ? "" : "s"}.`);
     }
@@ -7977,17 +8800,17 @@ var KanbanBoard = class {
     }
     const movedRow = this.input.rows.find((r) => r.id === rowId);
     if (!movedRow) return;
-    if (COMPUTED_FILE_PROPS.has(rankProp) || Object.prototype.hasOwnProperty.call(this.input.formulas, rankProp)) {
+    if (this.isComputedField(this.input.formulas, rankProp, movedRow)) {
       new import_obsidian6.Notice(`"${rankProp}" is a computed/formula field \u2014 pick a plain property for the manual order.`);
       return;
     }
     const crossColumn = toStr(movedRow.scope.get(group)) !== columnName;
     const crossLane = laneProp !== null && laneKeyOf(movedRow, laneProp) !== laneKey;
-    if (crossColumn && this.isComputedField(this.input.formulas, group)) {
+    if (crossColumn && this.isComputedField(this.input.formulas, group, movedRow)) {
       new import_obsidian6.Notice(`"${group}" is a computed/formula field \u2014 cards grouped by it can't be moved here.`);
       return;
     }
-    if (crossLane && laneProp !== null && this.isComputedField(this.input.formulas, laneProp)) {
+    if (crossLane && laneProp !== null && this.isComputedField(this.input.formulas, laneProp, movedRow)) {
       new import_obsidian6.Notice(`"${laneProp}" is a computed/formula field \u2014 cards can't be moved across swimlanes here.`);
       return;
     }
@@ -8021,7 +8844,6 @@ var KanbanBoard = class {
     if (rankWrites.length === 0 && !crossColumn && !crossLane) return;
     const rankById = new Map(rankWrites.map((w) => [w.id, w.rank]));
     const label = crossColumn || crossLane ? `Move to "${columnName}"` : "Reorder card";
-    const batch = this.plugin.undo.beginBatch(label);
     const movedWrites = [];
     if (crossColumn) {
       movedWrites.push({ key: group, value: columnName });
@@ -8038,18 +8860,37 @@ var KanbanBoard = class {
       this.host.requestRender();
       return;
     }
-    if (safeMoved.length > 0) await writeRowProperties(this.plugin, rowId, safeMoved, { batch });
-    for (const write of rankWrites) {
-      if (write.id === rowId) continue;
-      await writeRowProperties(this.plugin, write.id, [{ key: rankProp, value: write.rank }], { batch });
+    const log = new RefusalLog();
+    const byId = new Map(cellRows.map((r) => [r.id, r]));
+    const moved = await this.plugin.runBatch(label, async (batch) => {
+      if (safeMoved.length > 0 && !await writeMarkedRowFields(this.plugin, movedRow, safeMoved, { formulas: this.input.formulas, batch })) {
+        return false;
+      }
+      for (const write of rankWrites) {
+        if (write.id === rowId) continue;
+        const other = byId.get(write.id);
+        if (!other) continue;
+        await writeMarkedRowFields(this.plugin, other, [{ key: rankProp, value: write.rank }], { formulas: this.input.formulas, batch, onRefuse: log.collect });
+      }
+      return true;
+    });
+    if (!moved) {
+      this.host.requestRender();
+      return;
     }
-    this.plugin.undo.commitBatch(batch);
+    log.report("other cards (the manual order is only partly renumbered)");
     this.host.requestRender();
   }
   /** True when `prop` is a computed `file.*` accessor or a base formula — a field a card
-   * move must never overwrite with a literal. */
-  isComputedField(formulas, prop) {
-    return COMPUTED_FILE_PROPS.has(prop) || Object.prototype.hasOwnProperty.call(formulas, prop);
+   * move must never overwrite with a literal — for the rows about to be written. A task
+   * row whose own line carries `prop` can write it even when a formula shares the name
+   * (the same rule the write path applies, see `taskWriteKey`), so a guard over several
+   * rows refuses only when NONE of them can; the write path then refuses the rest one by
+   * one. Without rows (a new note) it is the plain note rule. */
+  isComputedField(formulas, prop, rows) {
+    const list = rows === void 0 ? [] : isRowList(rows) ? rows : [rows];
+    if (list.length === 0) return isComputedField(prop, formulas);
+    return list.every((r) => isComputedField(prop, formulas, r));
   }
   // ---- auto-scroll, touch, swimlanes, multi-select --------------------------
   /** The nearest scrollable ancestor of `el` (itself included), resolved at drag time. */
@@ -8366,11 +9207,11 @@ var KanbanBoard = class {
       return;
     }
     const movingColumn = targetRows.filter((r) => toStr(r.scope.get(group)) !== columnName);
-    if (movingColumn.length > 0 && this.isComputedField(formulas, group)) {
+    if (movingColumn.length > 0 && this.isComputedField(formulas, group, movingColumn)) {
       new import_obsidian6.Notice(`"${group}" is a computed/formula field \u2014 cards grouped by it can't be moved here.`);
       return;
     }
-    if (laneProp !== null && this.isComputedField(formulas, laneProp)) {
+    if (laneProp !== null && this.isComputedField(formulas, laneProp, targetRows)) {
       new import_obsidian6.Notice(`"${laneProp}" is a computed/formula field \u2014 cards can't be moved across swimlanes here.`);
       return;
     }
@@ -8384,31 +9225,33 @@ var KanbanBoard = class {
         }
       }
     }
-    const batch = this.plugin.undo.beginBatch(`Move ${targetRows.length} cards to "${columnName}"`);
+    const log = new RefusalLog();
     let moved = 0;
     let refused = 0;
-    for (const r of targetRows) {
-      const crossColumn = toStr(r.scope.get(group)) !== columnName;
-      const crossLane = laneProp !== null && laneKeyOf(r, laneProp) !== laneKey;
-      if (!crossColumn && !crossLane) continue;
-      const writes = [];
-      if (crossColumn) {
-        writes.push({ key: group, value: columnName });
-        if (this.plugin.settings.isPro) {
-          const matched = rulesForTransition(this.plugin.settings.automations, group, columnName);
-          writes.push(...computeRuleWrites(matched, (k) => r.scope.get(k), /* @__PURE__ */ new Date()));
+    await this.plugin.runBatch(`Move ${targetRows.length} cards to "${columnName}"`, async (batch) => {
+      for (const r of targetRows) {
+        const crossColumn = toStr(r.scope.get(group)) !== columnName;
+        const crossLane = laneProp !== null && laneKeyOf(r, laneProp) !== laneKey;
+        if (!crossColumn && !crossLane) continue;
+        const writes = [];
+        if (crossColumn) {
+          writes.push({ key: group, value: columnName });
+          if (this.plugin.settings.isPro) {
+            const matched = rulesForTransition(this.plugin.settings.automations, group, columnName);
+            writes.push(...computeRuleWrites(matched, (k) => r.scope.get(k), /* @__PURE__ */ new Date()));
+          }
         }
+        if (crossLane && laneProp !== null) writes.push(laneWrite(laneProp, laneKey));
+        const safe = flattenElementWrites(r, writes);
+        if (!safe) {
+          refused++;
+          continue;
+        }
+        if (safe.length > 0 && await writeMarkedRowFields(this.plugin, r, safe, { formulas: this.input.formulas, batch, onRefuse: log.collect })) moved++;
       }
-      if (crossLane && laneProp !== null) writes.push(laneWrite(laneProp, laneKey));
-      const safe = flattenElementWrites(r, writes);
-      if (!safe) {
-        refused++;
-        continue;
-      }
-      if (safe.length > 0 && await writeRowProperties(this.plugin, r.id, safe, { batch })) moved++;
-    }
-    this.plugin.undo.commitBatch(batch);
+    });
     this.selected.clear();
+    log.report("cards");
     new import_obsidian6.Notice(`Moved ${moved} card${moved === 1 ? "" : "s"} to "${columnName}".`);
     if (refused > 0) noticeFlattenRefused(group, refused);
     this.host.requestRender();
@@ -8438,17 +9281,37 @@ var KanbanBoard = class {
   async createCard(columnName, groupBy, template, lane) {
     const title = buildQuickAddTitle(columnName);
     const extra = template ? this.templateFields(template) : void 0;
+    const key = groupBy || "status";
+    if (this.isTaskBoard) {
+      const writes = [{ key, value: columnName }];
+      if (lane && lane.laneKey !== SWIMLANE_EMPTY && lane.swimProp && !this.isComputedField(this.input.formulas, lane.swimProp)) {
+        writes.push({ key: lane.swimProp, value: lane.laneKey });
+      }
+      const seeded = applyTaskWrites(quickAddTaskLine(), writes);
+      if (seeded.refused || seeded.inverse.length === 0) {
+        new import_obsidian6.Notice(`Bases Power Pack: couldn't add a task card to "${columnName}"${seeded.refused ? `: ${seeded.refused}` : ""}.`);
+        return;
+      }
+      try {
+        const file = await createSeededNote(this.plugin, this.plugin.settings.kanbanQuickAddFolder, key, columnName, title, extra, seeded.raw);
+        new import_obsidian6.Notice(`Created ${file.basename}`);
+      } catch (error) {
+        new import_obsidian6.Notice(`Bases Power Pack: could not create note (${String(error)}).`);
+      }
+      this.host.requestRender();
+      return;
+    }
     try {
       const file = await createSeededNote(
         this.plugin,
         this.plugin.settings.kanbanQuickAddFolder,
-        groupBy || "status",
+        key,
         columnName,
         title,
         extra
       );
       if (lane && lane.laneKey !== SWIMLANE_EMPTY && lane.swimProp && !this.isComputedField(this.input.formulas, lane.swimProp)) {
-        await writeRowProperty(this.plugin, file.path, lane.swimProp, lane.laneKey, false, { label: "Set swimlane" });
+        await writeRowProperty(this.plugin, file.path, lane.swimProp, lane.laneKey, false, { formulas: this.input.formulas, label: "Set swimlane" });
       }
       new import_obsidian6.Notice(`Created ${file.basename}`);
     } catch (error) {
@@ -8477,6 +9340,9 @@ var KanbanBoard = class {
     this.dismissCardHover();
   }
 };
+function isRowList(rows) {
+  return Array.isArray(rows);
+}
 
 // src/views/kanbanView.ts
 var VIEW_TYPE_KANBAN = "bpp-kanban-view";
@@ -8576,7 +9442,7 @@ var KanbanView = class extends PowerPackView {
   async render() {
     var _a;
     const token = ++this.renderToken;
-    const resolved = await this.plugin.getResolvedView();
+    const resolved = await this.resolveView();
     if (this.isStale(token)) return;
     const groupBy = this.plugin.settings.kanbanGroupBy || "status";
     const container = this.contentEl;
@@ -8617,8 +9483,9 @@ var KanbanView = class extends PowerPackView {
     this.lastBoardInput = input;
     this.board.render(input);
   }
-  /** Group-by options come from the cached whole-vault frontmatter key set (not a
-   * per-render scan of the resolved rows). O(1) per render, and — because it isn't
+  /** Group-by options come from the whole-vault frontmatter key set (not a per-render
+   * scan of the resolved rows). The plugin memoizes it on the note snapshot, so it is
+   * rebuilt once per vault change rather than on every render; and — because it isn't
    * limited to currently-shown rows — the picker still offers every real property on an
    * empty or heavily-filtered board, so a user is never stranded without a way to switch. */
   collectGroupByOptions(current) {
@@ -8756,7 +9623,7 @@ function clauseAt(src, i, lowerStyle = false) {
     if (!upper.startsWith(kw, i)) continue;
     const after = src[i + kw.length];
     if (after !== void 0 && /[\w.$]/.test(after)) continue;
-    if (/^\s*(?:[=!<>]|\)|,|\|\||&&)/.test(src.slice(i + kw.length))) continue;
+    if (/^\s*(?:[=<>]|!=|\)|,|\|\||&&)/.test(src.slice(i + kw.length))) continue;
     if (src.startsWith(kw, i) || atLineStart(src, i)) return kw;
     if (lowerStyle && src.startsWith(kw.toLowerCase(), i)) return kw;
   }
@@ -8876,6 +9743,35 @@ var FUNCTION_ALIASES = {
   upper: "upper"
 };
 var APPROXIMATE_ALIASES = /* @__PURE__ */ new Set(["econtains", "containsword"]);
+var TASK_FIELD_RE = /(?<![\w.$])([A-Za-z][A-Za-z]*)(?![\w$.]|\s*\()/g;
+var DATAVIEW_TASK_FIELDS = {
+  completed: "task.done",
+  checked: "task.checked",
+  status: "task.status",
+  text: "task.text",
+  line: "task.line",
+  parent: "task.parent",
+  tags: "task.tags",
+  path: "file.path"
+};
+var UNSUPPORTED_TASK_FIELDS = /* @__PURE__ */ new Set([
+  "fullycompleted",
+  "children",
+  "subtasks",
+  "visual",
+  "annotated",
+  "blockid",
+  "linecount",
+  "outlinks",
+  "link",
+  "section",
+  "header",
+  "position",
+  "symbol",
+  "real",
+  "task",
+  "list"
+]);
 function mapOutsideStrings(src, fn) {
   let out = "";
   let quote2 = null;
@@ -8899,13 +9795,23 @@ function mapOutsideStrings(src, fn) {
   }
   return out + fn(chunk);
 }
-function translateExpression(src) {
+function translateExpression(src, opts = {}) {
   const warnings = [];
   const unsupported = [];
   let usedNow = false;
   const approximated = /* @__PURE__ */ new Set();
+  const renamedTaskFields = /* @__PURE__ */ new Set();
   const out = mapOutsideStrings(src, (chunk) => {
     let c = chunk;
+    if (opts.task) {
+      c = c.replace(TASK_FIELD_RE, (match, name) => {
+        const lower = name.toLowerCase();
+        if (!Object.prototype.hasOwnProperty.call(DATAVIEW_TASK_FIELDS, lower)) return match;
+        const mapped = DATAVIEW_TASK_FIELDS[lower];
+        renamedTaskFields.add(`${name} \u2192 ${mapped}`);
+        return mapped;
+      });
+    }
     c = c.replace(/\band\b/gi, "&&").replace(/\bor\b/gi, "||").replace(/\bnot\b/gi, "!");
     c = c.replace(/(^|[^=!<>])=(?!=)/g, "$1==");
     c = c.replace(/\bdate\s*\(\s*today\s*\)/gi, "today()");
@@ -8933,6 +9839,16 @@ function translateExpression(src) {
   while ((m = callRe.exec(code)) !== null) {
     const name = m[1].toLowerCase();
     if (!KNOWN_FUNCTIONS.has(name)) unsupported.push(`${m[1]}()`);
+  }
+  if (opts.task) {
+    TASK_FIELD_RE.lastIndex = 0;
+    let f;
+    while ((f = TASK_FIELD_RE.exec(code)) !== null) {
+      if (UNSUPPORTED_TASK_FIELDS.has(f[1].toLowerCase())) unsupported.push(`the task field \`${f[1]}\``);
+    }
+    if (renamedTaskFields.size > 0) {
+      warnings.push(`TASK fields renamed for task rows: ${[...renamedTaskFields].join(", ")}.`);
+    }
   }
   for (const token of ["this.", "file.tasks", "file.lists", "file.day", "file.cday", "file.mday", "file.starred", "rows."]) {
     if (code.includes(token)) unsupported.push(token);
@@ -9212,6 +10128,7 @@ function convertDql(source) {
   const warnings = [];
   const errors = [...parseErrors];
   const conditions = [];
+  const taskOpts = { task: query.kind === "task" };
   if (query.from.trim().length > 0) {
     const from = translateFrom(query.from);
     warnings.push(...from.warnings);
@@ -9219,7 +10136,7 @@ function convertDql(source) {
     if (from.expr.length > 0) conditions.push(from.expr);
   }
   for (const clause of query.where) {
-    const t = translateExpression(clause);
+    const t = translateExpression(clause, taskOpts);
     warnings.push(...t.warnings);
     if (t.unsupported.length > 0) {
       errors.push(
@@ -9236,7 +10153,7 @@ function convertDql(source) {
   const order = [];
   const taken = /* @__PURE__ */ new Set();
   for (const col of query.columns) {
-    const t = translateExpression(col.expr);
+    const t = translateExpression(col.expr, taskOpts);
     warnings.push(...t.warnings);
     if (t.unsupported.length > 0) {
       warnings.push(`Column \`${truncate(col.expr)}\` uses ${t.unsupported.join(", ")} and was skipped.`);
@@ -9258,7 +10175,7 @@ function convertDql(source) {
   }
   if (query.limit !== null) warnings.push(`LIMIT ${query.limit} isn't supported \u2014 the view shows every matching row.`);
   if (query.flatten) {
-    const t = translateExpression(query.flatten.expr);
+    const t = translateExpression(query.flatten.expr, taskOpts);
     if (t.unsupported.length > 0) {
       errors.push(`FLATTEN \`${truncate(query.flatten.expr)}\` was dropped \u2014 no equivalent for ${t.unsupported.join(", ")}.`);
       query.flatten = null;
@@ -9269,7 +10186,7 @@ function convertDql(source) {
   const suggestedSettings = {};
   let groupExpr = null;
   if (query.groupBy) {
-    const t = translateExpression(query.groupBy);
+    const t = translateExpression(query.groupBy, taskOpts);
     if (t.unsupported.length > 0) {
       warnings.push(`GROUP BY \`${truncate(query.groupBy)}\` uses ${t.unsupported.join(", ")} and was skipped.`);
     } else {
@@ -9398,7 +10315,7 @@ var CalendarView = class extends PowerPackView {
       );
       return;
     }
-    const resolved = await this.plugin.getResolvedView();
+    const resolved = await this.resolveView();
     if (this.isStale(token)) return;
     this.captureSearchState();
     container.empty();
@@ -9694,7 +10611,8 @@ var CalendarView = class extends PowerPackView {
     if (!row) return;
     const original = row.scope.get(dateProp);
     await writeRowFields(this.plugin, row, [{ key: dateProp, value: rescheduleDateValue(original, targetKey) }], {
-      label: `Reschedule to ${targetKey}`
+      label: `Reschedule to ${targetKey}`,
+      formulas: this.viewFormulas
     });
     await this.render();
   }
@@ -9748,7 +10666,7 @@ var GalleryView = class extends PowerPackView {
       );
       return;
     }
-    const resolved = await this.plugin.getResolvedView();
+    const resolved = await this.resolveView();
     if (this.isStale(token)) return;
     this.captureSearchState();
     container.empty();
@@ -11478,6 +12396,8 @@ var GanttView = class extends PowerPackView {
      * metadata render doesn't snap the timeline back to day 0 AND a zoom change keeps the
      * same date centered instead of restoring a now-meaningless pixel offset. */
     this.pendingCenterDay = null;
+    /** A keyboard move/resize is being written; see the bar keydown handler. */
+    this.keyMovePending = false;
     /** Bar to re-focus after the next render — set by the keyboard move/resize
      * path so arrow-key scheduling isn't single-shot (render() empties the
      * container, which would drop focus to the body). Same pattern as the
@@ -11534,7 +12454,7 @@ var GanttView = class extends PowerPackView {
       );
       return;
     }
-    const resolved = await this.plugin.getResolvedView();
+    const resolved = await this.resolveView();
     if (this.isStale(token)) return;
     const active = container.ownerDocument.activeElement;
     if (active instanceof HTMLElement && container.contains(active)) {
@@ -11793,17 +12713,24 @@ var GanttView = class extends PowerPackView {
       return;
     }
     await writeRowFields(this.plugin, succ, [{ key: prop, value: next }], {
-      label: `Link "${succ.name}" after "${pred.name}"`
+      label: `Link "${succ.name}" after "${pred.name}"`,
+      formulas: this.viewFormulas
     });
     await this.render();
   }
   async unlinkRows(pred, succ) {
     const prop = this.plugin.settings.kanbanDependsProp.trim();
     if (!prop) return;
+    const task = taskItemOf(succ);
+    if (task && !lookupFieldCI(task.fields, prop).found) {
+      new import_obsidian13.Notice(`"${succ.name}" inherits "${prop}" from the note "${succ.note.name}". Remove the dependency there.`);
+      return;
+    }
     const next = removeDependency(succ.scope.get(prop), pred.name);
     if (next === null) return void this.render();
     await writeRowFields(this.plugin, succ, [{ key: prop, value: next }], {
-      label: `Unlink "${succ.name}" from "${pred.name}"`
+      label: `Unlink "${succ.name}" from "${pred.name}"`,
+      formulas: this.viewFormulas
     });
     await this.render();
   }
@@ -12014,9 +12941,13 @@ ${warning}`);
         } else if (evt.key === "ArrowRight" || evt.key === "ArrowLeft") {
           evt.preventDefault();
           const delta = evt.key === "ArrowRight" ? 1 : -1;
+          if (this.keyMovePending) return;
+          this.keyMovePending = true;
           this.focusBarId = row.id;
-          if (evt.shiftKey) void this.applyResize(row, startProp, endProp, delta);
-          else void this.applyMove(row, startProp, endProp, delta);
+          const move = evt.shiftKey ? this.applyResize(row, startProp, endProp, delta) : this.applyMove(row, startProp, endProp, delta);
+          void move.finally(() => {
+            this.keyMovePending = false;
+          });
         } else if (evt.key === "ContextMenu" || evt.key === "F10" && evt.shiftKey) {
           evt.preventDefault();
           openMenu(barEl);
@@ -12157,7 +13088,8 @@ ${warning}`);
           return;
         }
         void writeRowFields(this.plugin, row, [{ key: prop, value: rescheduleDateValue(raw, key) }], {
-          label: `Set ${which} date`
+          label: `Set ${which} date`,
+          formulas: this.viewFormulas
         }).then(() => this.render());
       }
     }).open();
@@ -12171,7 +13103,7 @@ ${warning}`);
     const moved = moveBarDates(startIso, endIso, deltaDays);
     const writes = [{ key: startProp, value: rescheduleDateValue(startRaw, moved.start) }];
     if (moved.end !== null) writes.push({ key: endProp, value: rescheduleDateValue(endRaw, moved.end) });
-    await writeRowFields(this.plugin, row, writes, { label: `Move "${row.name}"` });
+    await writeRowFields(this.plugin, row, writes, { label: `Move "${row.name}"`, formulas: this.viewFormulas });
     await this.render();
   }
   async applyResize(row, startProp, endProp, deltaDays) {
@@ -12182,7 +13114,8 @@ ${warning}`);
     const endIso = valueToDateString(endRaw);
     const nextEnd = resizeBarEnd(startIso, endIso, deltaDays);
     await writeRowFields(this.plugin, row, [{ key: endProp, value: rescheduleDateValue(endRaw, nextEnd) }], {
-      label: `Resize "${row.name}"`
+      label: `Resize "${row.name}"`,
+      formulas: this.viewFormulas
     });
     await this.render();
   }
@@ -12323,21 +13256,7 @@ function makeGhost(path) {
 function buildForest(inputs, knownPaths = /* @__PURE__ */ new Set()) {
   const byId = /* @__PURE__ */ new Map();
   for (const input of inputs) byId.set(input.id, makeNode(input));
-  const cyclic = /* @__PURE__ */ new Set();
-  for (const input of inputs) {
-    const seen = /* @__PURE__ */ new Set();
-    let cur = input.id;
-    while (cur !== null) {
-      if (seen.has(cur)) {
-        cyclic.add(input.id);
-        break;
-      }
-      seen.add(cur);
-      const node = byId.get(cur);
-      const p = node ? node.parentRef : null;
-      cur = p !== null && byId.has(p) ? p : null;
-    }
-  }
+  const cyclic = findCycleMembers(byId);
   const roots = [];
   const ghosts = /* @__PURE__ */ new Map();
   for (const input of inputs) {
@@ -12373,33 +13292,68 @@ function buildForest(inputs, knownPaths = /* @__PURE__ */ new Set()) {
   for (const root of roots) computeMetrics(root);
   return { roots, byId };
 }
-function computeMetrics(node) {
-  if (node.children.length === 0) {
-    const isLeafTask = !node.ghost;
+function findCycleMembers(byId) {
+  var _a, _b;
+  const cyclic = /* @__PURE__ */ new Set();
+  const settled = /* @__PURE__ */ new Set();
+  for (const start of byId.keys()) {
+    if (settled.has(start)) continue;
+    const path = [];
+    const onPath = /* @__PURE__ */ new Map();
+    let cur = start;
+    while (cur !== null && !settled.has(cur)) {
+      const at = onPath.get(cur);
+      if (at !== void 0) {
+        for (let i = at; i < path.length; i++) cyclic.add(path[i]);
+        break;
+      }
+      onPath.set(cur, path.length);
+      path.push(cur);
+      const p = (_b = (_a = byId.get(cur)) == null ? void 0 : _a.parentRef) != null ? _b : null;
+      cur = p !== null && byId.has(p) ? p : null;
+    }
+    for (const id of path) settled.add(id);
+  }
+  return cyclic;
+}
+function computeMetrics(root) {
+  const stack = [{ node: root, expanded: false }];
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1];
+    const node = top.node;
+    if (!top.expanded && node.children.length > 0) {
+      top.expanded = true;
+      for (const child of node.children) stack.push({ node: child, expanded: false });
+      continue;
+    }
+    stack.pop();
+    if (node.children.length === 0) {
+      const isLeafTask = !node.ghost;
+      node.metrics = {
+        descendantCount: 0,
+        leafTotal: isLeafTask ? 1 : 0,
+        leafDone: isLeafTask && node.done ? 1 : 0,
+        progress: isLeafTask ? node.done ? 100 : 0 : null
+      };
+      continue;
+    }
+    let descendantCount = 0;
+    let leafTotal = 0;
+    let leafDone = 0;
+    for (const child of node.children) {
+      const m = child.metrics;
+      descendantCount += (child.ghost ? 0 : 1) + m.descendantCount;
+      leafTotal += m.leafTotal;
+      leafDone += m.leafDone;
+    }
     node.metrics = {
-      descendantCount: 0,
-      leafTotal: isLeafTask ? 1 : 0,
-      leafDone: isLeafTask && node.done ? 1 : 0,
-      progress: isLeafTask ? node.done ? 100 : 0 : null
+      descendantCount,
+      leafTotal,
+      leafDone,
+      progress: leafTotal > 0 ? Math.round(leafDone / leafTotal * 100) : null
     };
-    return node.metrics;
   }
-  let descendantCount = 0;
-  let leafTotal = 0;
-  let leafDone = 0;
-  for (const child of node.children) {
-    const m = computeMetrics(child);
-    descendantCount += (child.ghost ? 0 : 1) + m.descendantCount;
-    leafTotal += m.leafTotal;
-    leafDone += m.leafDone;
-  }
-  node.metrics = {
-    descendantCount,
-    leafTotal,
-    leafDone,
-    progress: leafTotal > 0 ? Math.round(leafDone / leafTotal * 100) : null
-  };
-  return node.metrics;
+  return root.metrics;
 }
 function compareSiblings(a, b, orderOf) {
   const ao = orderOf(a.id);
@@ -12504,7 +13458,7 @@ var HierarchyView = class extends PowerPackView {
       );
       return;
     }
-    const resolved = await this.plugin.getResolvedView();
+    const resolved = await this.resolveView();
     if (this.isStale(token)) return;
     this.captureSearchState();
     container.empty();
@@ -12594,7 +13548,7 @@ var HierarchyView = class extends PowerPackView {
    * to (rebuild the same forest so collapsed-set membership always matches). */
   async collapseAll() {
     const parentProp = this.plugin.settings.hierarchyParentProp || "parent";
-    const resolved = await this.plugin.getResolvedView();
+    const resolved = await this.resolveView();
     const rows = filterRowsByText(resolved.rows, this.searchQuery);
     const knownPaths = new Set(this.plugin.getNotesSnapshot().map((n) => n.path));
     const inputs = rows.map((row) => ({
@@ -12825,7 +13779,8 @@ var HierarchyView = class extends PowerPackView {
       return;
     }
     await writeRowProperty(this.plugin, childId, parentProp, newParentId != null ? newParentId : "", newParentId === null, {
-      label: newParentId === null ? "Make top-level" : "Reparent note"
+      label: newParentId === null ? "Make top-level" : "Reparent note",
+      formulas: this.viewFormulas
     });
     await this.render();
   }
@@ -12999,7 +13954,7 @@ var PivotView = class extends PowerPackView {
       );
       return;
     }
-    const resolved = await this.plugin.getResolvedView();
+    const resolved = await this.resolveView();
     if (this.isStale(token)) return;
     this.captureSearchState();
     container.empty();
@@ -13428,7 +14383,7 @@ var DashboardView = class extends PowerPackView {
       );
       return;
     }
-    const resolved = await this.plugin.getResolvedView();
+    const resolved = await this.resolveView();
     if (this.isStale(token)) return;
     this.captureSearchState();
     container.empty();
@@ -13774,7 +14729,7 @@ var FeedView = class extends PowerPackView {
       );
       return;
     }
-    const resolved = await this.plugin.getResolvedView();
+    const resolved = await this.resolveView();
     if (this.isStale(token)) return;
     this.captureSearchState();
     container.empty();
@@ -13901,6 +14856,46 @@ function capitalize(s) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
+// src/query/mutationQueue.ts
+var MutationToken = class {
+  constructor(label) {
+    this.label = label;
+  }
+};
+var MutationQueue = class {
+  constructor() {
+    this.tail = Promise.resolve();
+    this.active = null;
+  }
+  /** True while a mutation holds the queue. */
+  get busy() {
+    return this.active !== null;
+  }
+  /**
+   * Run `fn` once every earlier mutation has finished. With the token of the
+   * mutation that currently holds the queue, `fn` runs immediately instead
+   * (an inner write of that mutation). A rejection is passed to the caller and
+   * never blocks the mutations queued after it.
+   */
+  run(label, fn, token) {
+    if (token !== void 0 && token === this.active) return fn(token);
+    const next = this.tail.then(async () => {
+      const held = new MutationToken(label);
+      this.active = held;
+      try {
+        return await fn(held);
+      } finally {
+        this.active = null;
+      }
+    });
+    this.tail = next.then(
+      () => void 0,
+      () => void 0
+    );
+    return next;
+  }
+};
+
 // src/bases/bodyIndex.ts
 var BATCH_SIZE = 64;
 var BodyIndex = class {
@@ -13912,6 +14907,8 @@ var BodyIndex = class {
     this.version = 0;
     /** Paths explicitly invalidated since the last build. */
     this.dirty = /* @__PURE__ */ new Set();
+    /** Paths whose last read failed → the error message. */
+    this.failures = /* @__PURE__ */ new Map();
   }
   getVersion() {
     return this.version;
@@ -13929,6 +14926,7 @@ var BodyIndex = class {
   /** Forget everything (feature turned off, or a vault-wide change). */
   clear() {
     this.dirty.clear();
+    this.failures.clear();
     if (this.entries.size === 0) return;
     this.entries.clear();
     this.version++;
@@ -13972,12 +14970,20 @@ var BodyIndex = class {
       if (prev && prev.mtime === file.stat.mtime && prev.size === file.stat.size) continue;
       const entry = await this.read(file);
       if (this.dirty.has(file.path)) continue;
+      if (entry === null) {
+        if (this.entries.delete(file.path)) changed = true;
+        continue;
+      }
+      this.failures.delete(file.path);
       this.entries.set(file.path, entry);
       changed = true;
       if (++sinceYield >= BATCH_SIZE) {
         sinceYield = 0;
         await yieldToUi();
       }
+    }
+    for (const path of [...this.failures.keys()]) {
+      if (!live.has(path)) this.failures.delete(path);
     }
     for (const path of [...this.entries.keys()]) {
       if (!live.has(path)) {
@@ -13988,19 +14994,27 @@ var BodyIndex = class {
     if (changed) this.version++;
     return changed;
   }
+  /** Paths whose last read failed, with the error, so a caller can say why a
+   * note's inline fields or tasks are missing. Cleared by a successful read. */
+  getReadFailures() {
+    return this.failures;
+  }
+  /** The parsed entry, or null when the read failed (see build()). */
   async read(file) {
     const mtime = file.stat.mtime;
     const size = file.stat.size;
-    let text = "";
+    let text;
     try {
       text = await this.app.vault.cachedRead(file);
-    } catch (e) {
-      text = "";
+    } catch (err) {
+      this.failures.set(file.path, err instanceof Error ? err.message : String(err));
+      return null;
     }
     return {
       mtime,
       size,
       inline: parseInlineFields(text),
+      noteInline: parseInlineFields(text, { skipTaskLines: true }),
       tasks: parseTasks(text, file.path, file.basename)
     };
   }
@@ -14008,6 +15022,40 @@ var BodyIndex = class {
 function yieldToUi() {
   return new Promise((resolve) => window.setTimeout(resolve, 0));
 }
+
+// src/settingsStore.ts
+async function loadSettingsFile(io, dir, now) {
+  const path = `${dir}/data.json`;
+  let text;
+  try {
+    if (!await io.exists(path)) return { kind: "ok", data: null };
+    text = await io.read(path);
+  } catch (error) {
+    return { kind: "unreadable", error };
+  }
+  try {
+    return { kind: "ok", data: JSON.parse(text) };
+  } catch (error) {
+    const backupPath = `${dir}/data.unreadable-${now}.json`;
+    try {
+      await io.write(backupPath, text);
+    } catch (e) {
+      return { kind: "unreadable", error };
+    }
+    return { kind: "recovered", backupPath, error };
+  }
+}
+var SerialWriter = class {
+  constructor(writeFn) {
+    this.writeFn = writeFn;
+    this.tail = Promise.resolve();
+  }
+  write(snapshot) {
+    const next = this.tail.then(() => this.writeFn(snapshot()));
+    this.tail = next.catch(() => void 0);
+    return next;
+  }
+};
 
 // src/main.ts
 var PREMIUM_VIEW_TYPES = [
@@ -14049,6 +15097,10 @@ var BasesPowerPackPlugin = class extends import_obsidian16.Plugin {
     this.licenseError = "";
     /** In-memory undo stack for the frontmatter writes every view makes. */
     this.undo = new UndoManager();
+    /** Every note mutation and every undo runs through this, one at a time, so
+     * a later edit's undo entry can never be pushed beneath an in-flight batch
+     * (see query/mutationQueue.ts). */
+    this.mutations = new MutationQueue();
     this.api = null;
     /** Cached vault snapshot shared by every view, PATCHED per-file as notes change
      * (a full rebuild only on first read, or when a change can't be safely
@@ -14061,6 +15113,9 @@ var BasesPowerPackPlugin = class extends import_obsidian16.Plugin {
     /** Memoized resolved view (rows + parsed base) so a re-render doesn't re-read the
      * .base file and rebuild every Row when nothing changed. */
     this.resolvedCache = null;
+    /** getFrontmatterKeys, memoized on the snapshot array it was computed from
+     * (any note change replaces that array). */
+    this.frontmatterKeysCache = null;
     /** Bumped only by changes that can actually move the LINK graph (a markdown
      * note changing, appearing, or disappearing). Keying the graph to dataVersion
      * instead would re-invert every link after a .base edit or a settings change,
@@ -14069,16 +15124,29 @@ var BasesPowerPackPlugin = class extends import_obsidian16.Plugin {
     /** Memoized link graph. Inverting resolvedLinks is O(total links) -- cheap
      * once, wasteful on every unrelated resolve. */
     this.linkGraphCache = null;
+    /** True while {@link performUndo} is applying (or waiting to apply) an entry. */
+    this.undoInFlight = false;
+    /** Broken expressions already reported this session, so a re-render doesn't
+     * repeat the notice. */
+    this.reportedExpressionErrors = /* @__PURE__ */ new Set();
+    /** Set once the body-read failure notice has been shown this session. */
+    this.reportedBodyReadFailures = false;
     /** Non-leaf hosts (the native Bases view) subscribed to plugin-wide refreshes via
      * {@link registerRefresh}, invoked by {@link refreshViews}. */
     this.refreshCallbacks = /* @__PURE__ */ new Set();
     /** Pending old→new path mappings from rename events, flushed together. */
     this.renameRetargets = /* @__PURE__ */ new Map();
     this.renameFlushTimer = null;
-    // Serialize writes: overlapping saveData calls (e.g. per-keystroke license
-    // verification) could otherwise finish out of order, letting a stale
-    // serialization win on disk.
-    this.savePromise = Promise.resolve();
+    /**
+     * True when data.json exists but could neither be read nor copied aside.
+     * Every save is then skipped for the session: the first one would replace
+     * the user's only copy of their filters, boards and license with defaults.
+     */
+    this.holdWrites = false;
+    /** One write at a time, newest state last; see {@link SerialWriter}. */
+    this.settingsWriter = null;
+    /** Throttles the save-failure notice: a failing disk fails every keystroke. */
+    this.lastSaveFailureNotice = 0;
   }
   async onload() {
     this.bodyIndex = new BodyIndex(this.app);
@@ -14235,11 +15303,16 @@ var BasesPowerPackPlugin = class extends import_obsidian16.Plugin {
    * settings property-name autocompletes so a user picks a real key instead of
    * typing one that doesn't exist and getting a silently empty view. */
   getFrontmatterKeys() {
+    var _a;
+    const notes = this.getNotesSnapshot();
+    if (((_a = this.frontmatterKeysCache) == null ? void 0 : _a.source) === notes) return [...this.frontmatterKeysCache.keys];
     const keys = /* @__PURE__ */ new Set();
-    for (const note of this.getNotesSnapshot()) {
+    for (const note of notes) {
       for (const k of Object.keys(note.frontmatter)) keys.add(k);
     }
-    return Array.from(keys).sort((a, b) => a.localeCompare(b));
+    const sorted = Array.from(keys).sort((a, b) => a.localeCompare(b));
+    this.frontmatterKeysCache = { source: notes, keys: sorted };
+    return [...sorted];
   }
   /** Drop the cached snapshot so the next read rebuilds from scratch — the
    * fallback for changes that can't be attributed to a single file. */
@@ -14335,8 +15408,9 @@ var BasesPowerPackPlugin = class extends import_obsidian16.Plugin {
   async getResolvedView() {
     const key = this.resolvedKey();
     if (this.resolvedCache && this.resolvedCache.key === key) return this.resolvedCache.view;
+    const version = this.dataVersion;
     const view = await resolveViewRows(this.app, this);
-    this.resolvedCache = { key: this.resolvedKey(), view };
+    if (this.dataVersion === version) this.resolvedCache = { key: this.resolvedKey(), view };
     return view;
   }
   /**
@@ -14344,17 +15418,95 @@ var BasesPowerPackPlugin = class extends import_obsidian16.Plugin {
    * writes. The inverses are applied with `record: false` so undoing an edit
    * doesn't push another entry onto the stack.
    */
+  /**
+   * Run a note mutation once every earlier one has finished (see
+   * query/mutationQueue.ts). `token` is the held mutation's own token: an inner
+   * write passes it and runs at once instead of waiting behind itself.
+   */
+  mutate(label, fn, token) {
+    return this.mutations.run(label, fn, token);
+  }
+  /**
+   * A multi-note operation as ONE queued mutation and ONE undo entry: the batch
+   * is opened when the operation gets the queue and committed before the queue
+   * is released, so no other edit can record in between. Writes passed the
+   * batch run inside the mutation.
+   */
+  runBatch(label, fn) {
+    return this.mutate(label, async (token) => {
+      const batch = this.undo.beginBatch(label);
+      batch.mutation = token;
+      try {
+        return await fn(batch);
+      } finally {
+        this.undo.commitBatch(batch);
+      }
+    });
+  }
   async performUndo() {
-    const entry = this.undo.pop();
-    if (!entry) return;
+    if (this.undoInFlight) return;
+    this.undoInFlight = true;
+    let undone = false;
+    try {
+      undone = await this.mutate("Undo", async (token) => {
+        const entry = this.undo.pop();
+        if (!entry) return false;
+        await this.applyUndoEntry(entry, token);
+        return true;
+      });
+    } finally {
+      this.undoInFlight = false;
+    }
+    if (undone) this.refreshViews();
+  }
+  async applyUndoEntry(entry, mutation) {
     let ok = 0;
+    const refusals = [];
+    const onRefuse = (name, reason) => {
+      refusals.push({ name, reason });
+    };
     for (const note of [...entry.notes].reverse()) {
-      if (await writeRowProperties(this, note.path, note.writes, { record: false })) ok++;
+      if (await writeRowProperties(this, note.path, note.writes, { record: false, onRefuse, mutation })) ok++;
+    }
+    if (entry.restore) {
+      try {
+        await entry.restore({ restored: ok, total: entry.notes.length });
+      } catch (error) {
+        console.error("Bases Power Pack: could not restore settings on undo", error);
+      }
     }
     const missed = entry.notes.length - ok;
-    const detail = missed > 0 ? ` (${missed} couldn't be restored)` : "";
-    new import_obsidian16.Notice(`Undid "${entry.label}" \u2014 restored ${ok} note${ok === 1 ? "" : "s"}${detail}.`);
-    this.refreshViews();
+    let detail = "";
+    if (missed > 0) {
+      const first = refusals[0];
+      detail = ` (${missed} couldn't be restored${first ? `: "${first.name}": ${first.reason}` : ""})`;
+    }
+    new import_obsidian16.Notice(`Undid "${entry.label}" \u2014 restored ${ok} note${ok === 1 ? "" : "s"}${detail}.`, missed > 0 ? 8e3 : void 0);
+  }
+  /** Tell the user, once per distinct source, that an expression the view
+   * depends on doesn't compile (it would otherwise just empty the view). */
+  noticeBrokenExpression(where, source, error, effect = "so it matches nothing") {
+    const id = `${where}\0${source}`;
+    if (this.reportedExpressionErrors.has(id)) return;
+    this.reportedExpressionErrors.add(id);
+    new import_obsidian16.Notice(`Bases Power Pack: ${where} has an expression that can't be read, ${effect}: ${source} (${error}).`, 1e4);
+  }
+  /**
+   * Say, once per session, that some notes' bodies couldn't be read: their
+   * inline fields and task rows are missing from every view, which otherwise
+   * looks like the notes simply have none. The paths go to the console.
+   */
+  noticeBodyReadFailures() {
+    if (this.reportedBodyReadFailures) return;
+    const failures = this.bodyIndex.getReadFailures();
+    if (failures.size === 0) return;
+    this.reportedBodyReadFailures = true;
+    console.warn("Bases Power Pack: couldn't read these notes' text:", Object.fromEntries(failures));
+    const n = failures.size;
+    new import_obsidian16.Notice(
+      `Bases Power Pack: ${n} note${n === 1 ? "" : "s"} couldn't be read, so ${n === 1 ? "its" : "their"} inline fields and tasks are missing from the views. See the developer console for which.`,
+      1e4
+    );
   }
   queueHierarchyRetarget(newPath, oldPath) {
     if (!this.settings.isPro || !oldPath || oldPath === newPath) return;
@@ -14387,12 +15539,13 @@ var BasesPowerPackPlugin = class extends import_obsidian16.Plugin {
       if (newParent !== void 0) targets.push({ path: file.path, newParent });
     }
     if (targets.length === 0) return;
-    const batch = this.undo.beginBatch(`Retarget ${targets.length} child note${targets.length === 1 ? "" : "s"}`);
-    let ok = 0;
-    for (const target of targets) {
-      if (await writeRowProperties(this, target.path, [{ key: parentProp, value: target.newParent }], { batch })) ok++;
-    }
-    this.undo.commitBatch(batch);
+    const ok = await this.runBatch(`Retarget ${targets.length} child note${targets.length === 1 ? "" : "s"}`, async (batch) => {
+      let written = 0;
+      for (const target of targets) {
+        if (await writeRowProperties(this, target.path, [{ key: parentProp, value: target.newParent }], { batch })) written++;
+      }
+      return written;
+    });
     if (ok > 0) {
       new import_obsidian16.Notice(`Bases Power Pack: repointed ${ok} child note${ok === 1 ? "" : "s"} after rename.`);
       this.refreshViews();
@@ -14550,7 +15703,7 @@ status: ${status}
     return changed;
   }
   async loadSettings() {
-    const data = await this.loadData();
+    const data = await this.readStoredSettings();
     const loaded = data !== null && typeof data === "object" ? data : {};
     this.settings = Object.assign({}, DEFAULT_SETTINGS, loaded);
     this.settings.purchaseUrl = DEFAULT_SETTINGS.purchaseUrl;
@@ -14607,10 +15760,58 @@ status: ${status}
     this.settings.galleryImageProp = coerceProp(this.settings.galleryImageProp, DEFAULT_SETTINGS.galleryImageProp);
     this.settings.dismissedHints = sanitizeStringArray(this.settings.dismissedHints, []);
   }
+  /** The plugin folder, or null outside a real install (then the stock API is used). */
+  settingsDir() {
+    var _a;
+    const dir = (_a = this.manifest) == null ? void 0 : _a.dir;
+    return dir && this.app.vault.adapter ? (0, import_obsidian16.normalizePath)(dir) : null;
+  }
+  /**
+   * data.json through the adapter, NOT `loadData`, which resolves `undefined`
+   * for a corrupt file and so cannot tell "unreadable" from "fresh install".
+   * See src/settingsStore.ts.
+   */
+  async readStoredSettings() {
+    const dir = this.settingsDir();
+    if (!dir) return this.loadData();
+    const outcome = await loadSettingsFile(this.app.vault.adapter, dir, Date.now());
+    if (outcome.kind === "ok") return outcome.data;
+    console.error("Bases Power Pack: could not read settings", outcome.error);
+    if (outcome.kind === "recovered") {
+      new import_obsidian16.Notice(
+        `Bases Power Pack: your settings could not be read, so defaults are in use. The unreadable file was kept as ${outcome.backupPath}.`,
+        15e3
+      );
+    } else {
+      this.holdWrites = true;
+      new import_obsidian16.Notice(
+        "Bases Power Pack: your settings could not be read. To protect them, nothing will be saved until you reload Obsidian.",
+        15e3
+      );
+    }
+    return null;
+  }
   async saveSettings(opts) {
+    var _a;
     if ((opts == null ? void 0 : opts.invalidateResolved) !== false) this.invalidateResolved();
-    this.savePromise = this.savePromise.then(() => this.saveData(this.settings));
-    return this.savePromise;
+    if (this.holdWrites) return;
+    const dir = this.settingsDir();
+    if (!dir) {
+      await this.saveData(this.settings);
+      return;
+    }
+    const adapter = this.app.vault.adapter;
+    (_a = this.settingsWriter) != null ? _a : this.settingsWriter = new SerialWriter((data) => adapter.write(`${dir}/data.json`, data));
+    try {
+      await this.settingsWriter.write(() => JSON.stringify(this.settings, null, 2));
+    } catch (err) {
+      console.error("Bases Power Pack: could not save settings", err);
+      const now = Date.now();
+      if (now - this.lastSaveFailureNotice > 1e4) {
+        this.lastSaveFailureNotice = now;
+        new import_obsidian16.Notice("Bases Power Pack: your settings could not be saved. See the console for the cause.");
+      }
+    }
   }
 };
 function sanitizeColumnSets(value) {

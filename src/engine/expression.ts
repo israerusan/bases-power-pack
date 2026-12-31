@@ -18,6 +18,11 @@
  *   primary   number | string | true | false | null | ident(.ident)* | fn(args) | ( expr )
  *
  * Arbitrary frontmatter keys (spaces, dashes) are reachable via `prop("key name")`.
+ *
+ * Obsidian's own `.base` syntax is accepted too: `note.status` and
+ * `formula.total` are resolved by the row scope (see `model/row.ts`), and the
+ * `file.inFolder()` / `file.hasTag()` / `file.hasLink()` / `file.hasProperty()`
+ * methods are implemented here (FILE_METHODS).
  */
 
 export type Value = number | string | boolean | null | Value[] | Date;
@@ -363,9 +368,100 @@ function looksDateLike(v: Value): boolean {
 	return typeof v === "string" && /^\s*\d{4}-\d{2}-\d{2}/.test(v);
 }
 
-/** Day number (days since epoch, UTC) of a date value — a `date()` Date instance
- * or a date-like string's leading ISO date — or null when it isn't a date. Time
- * suffixes are ignored: arithmetic works in whole days. */
+/**
+ * A `date()` value is a FLOATING date-time: its UTC fields hold the wall-clock
+ * date and time as written, whatever the machine's zone. `date("2026-06-01T09:00")`
+ * is June 1st in Sydney and in Los Angeles alike. The old `new Date(str)`
+ * parsed a date-only string as UTC midnight but a timed one as LOCAL time, and
+ * the day was then read back in UTC, so a timed value landed on the wrong day
+ * either side of UTC (`date(due) == "2026-06-01"` false in Sydney, `date(x) + 1`
+ * skipping a day in Los Angeles).
+ *
+ * Only an INSTANT is converted through the local zone: an epoch-ms number
+ * (`file.mtime`), a string carrying an explicit zone (`…Z`, `…+10:00`), or a
+ * real `Date` object handed in by a scope. Its local wall clock is the day the
+ * user would call it. Dates this engine made are already floating and are
+ * marked (see {@link FLOATING}) so they are never converted twice.
+ */
+function floatingDate(v: Value): Date | null {
+	if (v instanceof Date) return toFloating(v);
+	if (typeof v === "number") return Number.isFinite(v) ? floatingFromInstant(new Date(v)) : null;
+	if (typeof v !== "string") return null;
+	const s = v.trim();
+	if (s.length === 0) return null;
+	const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d{1,3})\d*)?)?)?$/.exec(s);
+	if (m) {
+		const parts = m.slice(1).map((p) => (p === undefined ? 0 : Number(p)));
+		const ms = m[7] === undefined ? 0 : Number(m[7].padEnd(3, "0"));
+		return utcDate(parts[0], parts[1] - 1, parts[2], parts[3], parts[4], parts[5], ms);
+	}
+	const d = new Date(s);
+	return Number.isNaN(d.getTime()) ? null : floatingFromInstant(d);
+}
+
+/** A Date whose UTC fields are exactly these, or null for an impossible value
+ * (`2026-02-31`, `25:00`) — Date.UTC would silently roll it into the next
+ * month/day. setUTCFullYear avoids Date.UTC's two-digit-year remap. */
+function utcDate(y: number, mo: number, d: number, h: number, mi: number, s: number, ms: number): Date | null {
+	const out = new Date(0);
+	out.setUTCFullYear(y, mo, d);
+	out.setUTCHours(h, mi, s, ms);
+	if (Number.isNaN(out.getTime())) return null;
+	const ok =
+		out.getUTCFullYear() === y &&
+		out.getUTCMonth() === mo &&
+		out.getUTCDate() === d &&
+		out.getUTCHours() === h &&
+		out.getUTCMinutes() === mi &&
+		out.getUTCSeconds() === s;
+	return ok ? markFloating(out) : null;
+}
+
+/**
+ * The Dates this engine created: floating already (UTC fields = wall clock).
+ * Every other Date reaching the engine (a scope value, a formula input from
+ * elsewhere) is a real INSTANT and is converted from its LOCAL calendar fields
+ * once, on the way in. Without the mark a floating date would be converted
+ * again and drift by the zone offset every time it passed through a scope.
+ */
+const FLOATING = new WeakSet<Date>();
+
+function markFloating(d: Date): Date {
+	FLOATING.add(d);
+	return d;
+}
+
+/** A Date as the engine's floating representation (see {@link floatingDate}). */
+function toFloating(d: Date): Date | null {
+	if (Number.isNaN(d.getTime())) return null;
+	return FLOATING.has(d) ? d : floatingFromInstant(d);
+}
+
+function floatingFromInstant(d: Date): Date | null {
+	if (Number.isNaN(d.getTime())) return null;
+	return utcDate(
+		d.getFullYear(),
+		d.getMonth(),
+		d.getDate(),
+		d.getHours(),
+		d.getMinutes(),
+		d.getSeconds(),
+		d.getMilliseconds()
+	);
+}
+
+/** An epoch-ms number (`file.mtime`, `file.ctime`) compared with a date reads
+ * as the floating date of that instant; otherwise the value is unchanged. A
+ * number compared with a NON-date keeps its numeric meaning. */
+function epochAsDate(v: Value, other: Value): Value {
+	if (typeof v !== "number" || !(other instanceof Date || looksDateLike(other))) return v;
+	return floatingDate(v) ?? v;
+}
+
+/** Day number (days since epoch) of a date value — a `date()` Date instance
+ * (floating, see {@link floatingDate}) or a date-like string's leading ISO
+ * date — or null when it isn't a date. Time suffixes are ignored: arithmetic
+ * works in whole days. */
 function isoDayNumber(v: Value): number | null {
 	if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : Math.floor(v.getTime() / 86400000);
 	if (typeof v !== "string") return null;
@@ -417,7 +513,9 @@ export function arithNumber(v: Value): number {
  * coerce to numbers — including numeric-with-unit strings like `"50%"` or
  * `"5 pts"` via {@link arithNumber} — compare numerically; otherwise lexically.
  */
-function compare(a: Value, b: Value): number {
+function compare(a0: Value, b0: Value): number {
+	const a = epochAsDate(a0, b0);
+	const b = epochAsDate(b0, a0);
 	// A date() instance compares by ISO day, never by its toString() form
 	// ("...T00:00:00.000Z"), so date(due) < "2026-06-01" orders correctly.
 	if (a instanceof Date && b instanceof Date) {
@@ -457,8 +555,10 @@ function compare(a: Value, b: Value): number {
  * by exact string — two different dates or versions are never equal, and
  * `date == today` is date-accurate rather than "same year".
  */
-function looseEquals(a: Value, b: Value): boolean {
-	if (a === null || b === null) return a === b || (isEmpty(a) && isEmpty(b));
+function looseEquals(a0: Value, b0: Value): boolean {
+	if (a0 === null || b0 === null) return a0 === b0 || (isEmpty(a0) && isEmpty(b0));
+	const a = epochAsDate(a0, b0);
+	const b = epochAsDate(b0, a0);
 	// A date() instance never string-equals a plain ISO date; compare by day.
 	if (a instanceof Date && b instanceof Date) {
 		const ta = a.getTime();
@@ -547,14 +647,13 @@ const BUILTINS: Record<string, BuiltIn> = {
 	join: (a) => flatten([a[0]]).map(toStr).join(a[1] !== undefined ? toStr(a[1]) : ", "),
 	default: (a) => (isEmpty(a[0]) ? a[1] ?? null : a[0]),
 	list: (a) => a,
-	date: (a) => {
-		const d = new Date(toStr(a[0]));
-		return Number.isNaN(d.getTime()) ? null : d;
-	},
+	// A finite number is epoch ms (`date(file.mtime)`); see floatingDate for why
+	// the result is zone-independent.
+	date: (a) => floatingDate(a[0] ?? null),
 	datediff: (a) => {
-		const d1 = new Date(toStr(a[0]));
-		const d2 = new Date(toStr(a[1]));
-		if (Number.isNaN(d1.getTime()) || Number.isNaN(d2.getTime())) return null;
+		const d1 = floatingDate(a[0] ?? null);
+		const d2 = floatingDate(a[1] ?? null);
+		if (!d1 || !d2) return null;
 		return Math.round((d1.getTime() - d2.getTime()) / 86400000);
 	},
 	// today() → the LOCAL calendar date as an ISO `YYYY-MM-DD` string, so relative
@@ -566,6 +665,9 @@ const BUILTINS: Record<string, BuiltIn> = {
 		const dd = String(d.getDate()).padStart(2, "0");
 		return `${d.getFullYear()}-${mm}-${dd}`;
 	},
+	// now() → the current LOCAL date and time as a floating date (Obsidian's
+	// `.base` clock: `file.mtime > now() - "1 week"`).
+	now: () => floatingFromInstant(new Date()),
 };
 
 function evalNode(node: Node, scope: EvalScope): Value {
@@ -612,6 +714,13 @@ function evalBinary(node: Extract<Node, { t: "bin" }>, scope: EvalScope): Value 
 
 	const a = evalNode(node.a, scope);
 	const b = evalNode(node.b, scope);
+	// A missing value is NOT ORDERED against anything: all four comparisons are
+	// false. It used to compare as "", which sorts before every date, so
+	// `due < today()` matched every undated note (an "Overdue" filter listing
+	// all of them, a color rule painting every undated card red).
+	if ((node.op === "<" || node.op === "<=" || node.op === ">" || node.op === ">=") && (isEmpty(a) || isEmpty(b))) {
+		return false;
+	}
 	switch (node.op) {
 		case "==":
 		case "===":
@@ -628,6 +737,11 @@ function evalBinary(node: Extract<Node, { t: "bin" }>, scope: EvalScope): Value 
 		case ">=":
 			return compare(a, b) >= 0;
 		case "+": {
+			// A date plus a duration string (`date(due) + "3 days"`), either order.
+			// (Not `??`: a null shift is an answer — an impossible date — not "n/a".)
+			let later = shiftByDuration(a, b, 1);
+			if (later === undefined) later = shiftByDuration(b, a, 1);
+			if (later !== undefined) return later;
 			// Date arithmetic FIRST: a Date operand's getTime() must never reach
 			// strictNumber below, or `date(x) + 7` would add 7 milliseconds instead
 			// of shifting 7 days. Only a REAL number operand shifts; a numeric STRING
@@ -647,6 +761,9 @@ function evalBinary(node: Extract<Node, { t: "bin" }>, scope: EvalScope): Value 
 			return toStr(a) + toStr(b);
 		}
 		case "-": {
+			// A date minus a duration string (`now() - "1 week"`).
+			const earlier = shiftByDuration(a, b, -1);
+			if (earlier !== undefined) return earlier;
 			// Date math first: date − date = whole-day difference, date − N days = the
 			// earlier date (N must be a real integer number). Everything else needs
 			// both sides numeric via arithNumber — the old lenient parseFloat read
@@ -671,6 +788,81 @@ function evalBinary(node: Extract<Node, { t: "bin" }>, scope: EvalScope): Value 
 	return null;
 }
 
+/** `"1 week"`, `"3 days"`, `"-2 hours"` — Obsidian's duration strings. The
+ * WHOLE string must be one: a number (optionally negative) and a unit. Text
+ * that merely ends in a unit (`" days"`, `"overdue 3 days"`) is a string, and
+ * `due + " days"` stays concatenation. */
+const DURATION_RE = /^\s*(-?\d+(?:\.\d+)?)\s*(minute|hour|day|week|month|year)s?\s*$/i;
+
+const DURATION_MS: Record<string, number> = { minute: 60000, hour: 3600000, day: 86400000, week: 604800000 };
+
+/**
+ * `date ± duration`: the floating date shifted by the duration (a Date, so
+ * hours and minutes survive), null when the shift is impossible, or undefined
+ * when `date` isn't a date or `duration` isn't a duration string (the caller's
+ * ordinary arithmetic applies). Months and years move the calendar fields and
+ * clamp to the month's last day (Jan 31 + 1 month = Feb 28/29).
+ */
+function shiftByDuration(date: Value, duration: Value, sign: 1 | -1): Value | undefined {
+	if (typeof duration !== "string") return undefined;
+	const m = DURATION_RE.exec(duration);
+	if (!m) return undefined;
+	if (!(date instanceof Date) && !looksDateLike(date)) return undefined;
+	const base = floatingDate(date);
+	if (!base) return null;
+	const n = sign * Number(m[1]);
+	const unit = m[2].toLowerCase();
+	if (hasOwnKey(DURATION_MS, unit)) {
+		const t = base.getTime() + n * DURATION_MS[unit];
+		return Number.isFinite(t) && !Number.isNaN(new Date(t).getTime()) ? markFloating(new Date(t)) : null;
+	}
+	if (!Number.isInteger(n)) return null;
+	const months = unit === "year" ? n * 12 : n;
+	const total = base.getUTCFullYear() * 12 + base.getUTCMonth() + months;
+	const y = Math.floor(total / 12);
+	const mo = total - y * 12;
+	const lastDay = new Date(Date.UTC(2000, mo + 1, 0)).getUTCDate();
+	const day = Math.min(base.getUTCDate(), mo === 1 ? daysInFebruary(y) : lastDay);
+	return utcDate(y, mo, day, base.getUTCHours(), base.getUTCMinutes(), base.getUTCSeconds(), base.getUTCMilliseconds());
+}
+
+function daysInFebruary(y: number): number {
+	return (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0 ? 29 : 28;
+}
+
+/**
+ * Methods on a value, as Obsidian's `.base` syntax writes them:
+ * `status.contains("x")`, `tags.isEmpty()`, `file.name.startsWith("2026")`.
+ * Identifiers may contain dots, so `a.b.contains(y)` is the method `contains`
+ * applied to the value of `a.b`. String matching is case-sensitive, as in
+ * Obsidian (the function forms `contains()` / `startswith()` stay
+ * case-insensitive, as they always were).
+ */
+const VALUE_METHODS: Record<string, (receiver: Value, args: Value[]) => Value> = {
+	contains: (r, a) => {
+		if (Array.isArray(r)) return r.some((x) => looseEquals(x, a[0] ?? null));
+		if (r === null) return false;
+		return toStr(r).includes(toStr(a[0] ?? null));
+	},
+	isempty: (r) => isEmpty(r),
+	startswith: (r, a) => r !== null && toStr(r).startsWith(toStr(a[0] ?? null)),
+	endswith: (r, a) => r !== null && toStr(r).endsWith(toStr(a[0] ?? null)),
+	lower: (r) => toStr(r).toLowerCase(),
+	upper: (r) => toStr(r).toUpperCase(),
+};
+
+/** How a call node resolves: a special form, a `file.*` method, a value
+ * method on a dotted receiver, a built-in function — or nothing (null). */
+function callKind(name: string): "special" | "file" | "method" | "builtin" | null {
+	const lower = name.toLowerCase();
+	if (lower === "if" || lower === "prop") return "special";
+	// The `file.*` methods keep priority: `file.hasTag(x)` is never "hasTag of file".
+	if (lower.startsWith("file.") && hasOwnKey(FILE_METHODS, lower.slice(5))) return "file";
+	const dot = name.lastIndexOf(".");
+	if (dot > 0) return hasOwnKey(VALUE_METHODS, lower.slice(dot + 1)) ? "method" : null;
+	return hasOwnKey(BUILTINS, lower) ? "builtin" : null;
+}
+
 function evalCall(node: Extract<Node, { t: "call" }>, scope: EvalScope): Value {
 	const name = node.name.toLowerCase();
 	// `if` and `prop` are special forms.
@@ -685,10 +877,80 @@ function evalCall(node: Extract<Node, { t: "call" }>, scope: EvalScope): Value {
 		const key = toStr(evalNode(node.args[0], scope));
 		return normalizeValue(scope.get(key));
 	}
+	// Own keys only: `BUILTINS["constructor"]` is Object itself, so
+	// `constructor(1)` used to "work" and return [1].
+	const kind = callKind(node.name);
+	if (kind === "file") {
+		return FILE_METHODS[name.slice(5)](
+			node.args.map((a) => evalNode(a, scope)),
+			scope
+		);
+	}
+	if (kind === "method") {
+		const dot = node.name.lastIndexOf(".");
+		// The receiver keeps its own spelling: property names are case-sensitive.
+		const receiver = normalizeValue(scope.get(node.name.slice(0, dot)));
+		return VALUE_METHODS[name.slice(dot + 1)](
+			receiver,
+			node.args.map((a) => evalNode(a, scope))
+		);
+	}
+	if (kind !== "builtin") throw new ExprError(`Unknown function '${node.name}'`);
 	const fn = BUILTINS[name];
-	if (!fn) throw new ExprError(`Unknown function '${node.name}'`);
 	const args = node.args.map((a) => evalNode(a, scope));
 	return fn(args);
+}
+
+/** A link target reduced to a comparable name: `[[Folder/Note|alias]]`,
+ * `Folder/Note.md` and `note#Heading` all become `folder/note`. */
+function linkKey(v: Value): string {
+	let s = toStr(v).trim();
+	const wiki = /^!?\[\[([^\]]*)\]\]$/.exec(s);
+	if (wiki) s = wiki[1];
+	s = s.split("|")[0].split("#")[0].trim();
+	return s.replace(/\.md$/i, "").toLowerCase();
+}
+
+/**
+ * The `file.*` methods Obsidian writes into a `.base` file's filters
+ * (`file.inFolder("Projects")`, `file.hasTag("x")`, …). They read the row's own
+ * computed `file.*` properties through the scope. Without them every such
+ * filter threw "unknown function", evaluated to null, and emptied the view.
+ */
+const FILE_METHODS: Record<string, (args: Value[], scope: EvalScope) => Value> = {
+	// In the folder or any folder below it. `""` / `"/"` is the vault root.
+	infolder: (a, scope) => {
+		const target = toStr(a[0] ?? null).trim().replace(/^\/+|\/+$/g, "");
+		const folder = toStr(normalizeValue(scope.get("file.folder"))).replace(/^\/+|\/+$/g, "");
+		if (target.length === 0) return true;
+		return folder === target || folder.startsWith(`${target}/`);
+	},
+	// Any of the given tags, nested tags included (`#project` matches `#project/a`).
+	hastag: (a, scope) => {
+		const tags = normalizeValue(scope.get("file.tags"));
+		return a.some((t) => BUILTINS.hastag([tags, t]) === true);
+	},
+	// Links TO the target (by path or basename). Needs the link graph; with it
+	// off there are no outlinks and this is false.
+	haslink: (a, scope) => {
+		const target = linkKey(a[0] ?? null);
+		if (target.length === 0) return false;
+		const raw = normalizeValue(scope.get("file.outlinks"));
+		const links = Array.isArray(raw) ? raw : raw === null ? [] : [raw];
+		return links.some((l) => {
+			const key = linkKey(l);
+			return key === target || key.split("/").pop() === target;
+		});
+	},
+	// The note sets this property (to any value, empty included).
+	hasproperty: (a, scope) => {
+		const key = toStr(a[0] ?? null).trim();
+		return key.length > 0 && scope.get(`note.${key}`) !== undefined;
+	},
+};
+
+function hasOwnKey(obj: object, key: string): boolean {
+	return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
 function safeArith(n: number): Value {
@@ -710,7 +972,9 @@ function normalizeValue(v: unknown): Value {
 	if (v === null || typeof v === "number" || typeof v === "string" || typeof v === "boolean") {
 		return v;
 	}
-	if (v instanceof Date) return v;
+	// A real Date from a scope is an instant; read it as the local calendar day
+	// and time it stands for, so `date(due) == "2026-06-01"` holds in Sydney too.
+	if (v instanceof Date) return toFloating(v);
 	if (Array.isArray(v)) return v.map(normalizeValue);
 	// Objects (e.g. nested frontmatter) collapse to their string form.
 	return toStr(v);
@@ -719,20 +983,79 @@ function normalizeValue(v: unknown): Value {
 // ---- Public API + cache ----------------------------------------------------
 
 const CACHE = new Map<string, CompiledExpression>();
+/** Each compiled expression's AST, for the static checks in {@link expressionError}. */
+const ASTS = new WeakMap<CompiledExpression, Node>();
+/** Sources that failed to parse, with the error. Cached like successes: a
+ * broken saved filter used to be re-tokenized and re-thrown once per row on
+ * every render. */
+const FAILED = new Map<string, ExprError>();
 
 export function compileExpression(source: string): CompiledExpression {
 	const cached = CACHE.get(source);
 	if (cached) return cached;
-	const ast = new Parser(tokenize(source)).parse();
+	const failed = FAILED.get(source);
+	if (failed) throw failed;
+	let ast: ReturnType<Parser["parse"]>;
+	try {
+		ast = new Parser(tokenize(source)).parse();
+	} catch (err) {
+		const error = err instanceof ExprError ? err : new ExprError(String(err));
+		if (FAILED.size > 500) FAILED.clear();
+		FAILED.set(source, error);
+		throw error;
+	}
 	const compiled: CompiledExpression = {
 		source,
 		eval(scope: EvalScope): Value {
 			return evalNode(ast, scope);
 		},
 	};
+	ASTS.set(compiled, ast);
 	if (CACHE.size > 500) CACHE.clear();
 	CACHE.set(source, compiled);
 	return compiled;
+}
+
+/** The first call in `node` naming no function or method, or null. An unknown
+ * function only throws when it is evaluated (and evaluateSafe turns that into
+ * null), so a filter calling one parses fine and quietly matches nothing. */
+function unknownCall(node: Node): string | null {
+	switch (node.t) {
+		case "call": {
+			if (callKind(node.name) === null) return node.name;
+			for (const arg of node.args) {
+				const bad = unknownCall(arg);
+				if (bad !== null) return bad;
+			}
+			return null;
+		}
+		case "unary":
+			return unknownCall(node.x);
+		case "bin":
+			return unknownCall(node.a) ?? unknownCall(node.b);
+		case "ternary":
+			return unknownCall(node.c) ?? unknownCall(node.a) ?? unknownCall(node.b);
+		default:
+			return null;
+	}
+}
+
+/**
+ * Why `source` will not compile, or null when it does. For telling the user
+ * about a broken filter or formula, which otherwise evaluates to null and
+ * quietly empties the view.
+ */
+export function expressionError(source: string): string | null {
+	if (!source.trim()) return null;
+	let compiled: CompiledExpression;
+	try {
+		compiled = compileExpression(source);
+	} catch (err) {
+		return err instanceof Error ? err.message : String(err);
+	}
+	const ast = ASTS.get(compiled);
+	const bad = ast ? unknownCall(ast) : null;
+	return bad === null ? null : `Unknown function '${bad}'`;
 }
 
 /** Evaluate `source` against `scope`, returning `null` on any parse/eval error. */
