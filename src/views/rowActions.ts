@@ -172,8 +172,17 @@ export function addCommonRowMenuItems(
  * Show a context menu anchored either to the originating mouse event (right-click) or,
  * for a keyboard / overflow-button trigger, below an anchor element.
  */
+/**
+ * True when a menu anchor is the originating mouse event rather than an element.
+ * Structural, not `instanceof MouseEvent`: an event from a pop-out window belongs to
+ * that window's realm and fails the main window's `instanceof`.
+ */
+export function isMouseAnchor(anchor: MouseEvent | HTMLElement): anchor is MouseEvent {
+	return !("nodeType" in anchor);
+}
+
 export function showMenuAtAnchor(menu: Menu, anchor: MouseEvent | HTMLElement): void {
-	if (anchor instanceof MouseEvent) {
+	if (isMouseAnchor(anchor)) {
 		menu.showAtMouseEvent(anchor);
 	} else {
 		const r = anchor.getBoundingClientRect();
@@ -244,7 +253,9 @@ export function applyColorRule(plugin: BasesPowerPackPlugin, el: HTMLElement, ro
 /** True when a `dragleave` genuinely exits `el` rather than crossing onto a child. */
 export function dragTrulyLeft(el: HTMLElement, evt: DragEvent): boolean {
 	const to = evt.relatedTarget;
-	return !(to instanceof Node) || !el.contains(to);
+	// Structural check: a pop-out window's nodes fail the main realm's `instanceof Node`.
+	if (!to || !("nodeType" in to)) return true;
+	return !el.contains(to as Node);
 }
 
 /** A friendly empty state: optional title, a body line, and optional action buttons

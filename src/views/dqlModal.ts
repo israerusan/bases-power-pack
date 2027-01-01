@@ -71,7 +71,10 @@ export class DqlConvertModal extends Modal {
 					if (!this.conversion) return;
 					void navigator.clipboard
 						.writeText(conversionToBaseYaml(this.conversion))
-						.then(() => new Notice("Base YAML copied."));
+						.then(
+							() => new Notice("Base YAML copied."),
+							() => new Notice("Couldn't copy to the clipboard. Select the YAML below and copy it by hand.")
+						);
 				})
 			)
 			.addButton((btn) => {

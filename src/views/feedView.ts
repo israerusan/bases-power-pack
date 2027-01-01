@@ -1,4 +1,5 @@
 import { Menu } from "obsidian";
+import { isMouseAnchor } from "./rowActions";
 import type { Row } from "../model/row";
 import { PowerPackView } from "./abstractView";
 import { formatCardField } from "../query/kanban";
@@ -90,11 +91,7 @@ export class FeedView extends PowerPackView {
 					],
 				});
 			} else {
-				this.renderEmptyState(container, {
-					title: "Nothing on the timeline yet",
-					body: `The feed groups notes by "${this.plugin.settings.feedDateProp}". Notes with no date collect in an Undated section — if it's empty, add a date property or change the Date control.`,
-					actions: [{ label: "Open settings", onClick: () => this.openSettings() }],
-				});
+				this.renderNoRowsState(container, resolved);
 			}
 			return;
 		}
@@ -198,7 +195,7 @@ export class FeedView extends PowerPackView {
 	}
 
 	private openItemMenu(anchor: MouseEvent | HTMLElement, row: Row): void {
-		if (anchor instanceof MouseEvent) anchor.preventDefault();
+		if (isMouseAnchor(anchor)) anchor.preventDefault();
 		const menu = new Menu();
 		this.addCommonRowMenuItems(menu, row, this.plugin.settings.kanbanCardFields, () => void this.render());
 		this.showMenuAtAnchor(menu, anchor);

@@ -86,12 +86,7 @@ export class PivotView extends PowerPackView {
 					],
 				});
 			} else {
-				const s = this.plugin.settings;
-				this.renderEmptyState(container, {
-					title: "Nothing to pivot yet",
-					body: `Pick a row and column property (currently row "${s.pivotRowProp}" × column "${s.pivotColProp}") that your notes actually use, or open settings to change them.`,
-					actions: [{ label: "Open settings", onClick: () => this.openSettings() }],
-				});
+				this.renderNoRowsState(container, resolved);
 			}
 			this.restoreDrill();
 			return;

@@ -1,4 +1,4 @@
-import { Notice, Plugin, TFile, WorkspaceLeaf, normalizePath } from "obsidian";
+import { Notice, Plugin, TFile, WorkspaceLeaf, debounce, normalizePath } from "obsidian";
 import {
 	BasesPowerPackSettings,
 	BasesPowerPackSettingTab,
@@ -162,6 +162,21 @@ export default class BasesPowerPackPlugin extends Plugin {
 				} else {
 					this.invalidateSnapshot();
 				}
+				// Follow a renamed or moved active base (a folder move fires one event per
+				// file): otherwise every view would go blank saying the base is gone.
+				if (file instanceof TFile && oldPath === this.settings.activeBasePath) {
+					this.settings.activeBasePath = file.path;
+					void this.saveSettings().then(() => this.refreshViews());
+				}
+			})
+		);
+		// The active base re-created at its path (after a delete, or a sync restoring it):
+		// views showing "can't be used" should pick it up without waiting for a note edit.
+		this.registerEvent(
+			this.app.vault.on("create", (file) => {
+				if (!(file instanceof TFile) || file.path !== this.settings.activeBasePath) return;
+				this.invalidateResolved();
+				this.refreshViews();
 			})
 		);
 		// A .base file edit changes the resolved rows but fires no metadataCache
@@ -220,7 +235,7 @@ export default class BasesPowerPackPlugin extends Plugin {
 		// ---- Commands --------------------------------------------------------
 		this.addCommand({
 			id: "open-kanban-view",
-			name: "Open Kanban view (Lite)",
+			name: "Open Kanban view",
 			callback: () => void this.activateView(VIEW_TYPE_KANBAN),
 		});
 
@@ -275,10 +290,14 @@ export default class BasesPowerPackPlugin extends Plugin {
 		this.addCommand({
 			id: "convert-dataview-query",
 			name: "Convert a Dataview query to a base (Premium)",
-			checkCallback: (checking) => {
-				if (!this.settings.isPro) return false;
-				if (!checking) new DqlConvertModal(this.app, this).open();
-				return true;
+			// Always listed, like the Premium view commands: a Lite user who reads about the
+			// converter must be able to find it (and learn it needs Premium).
+			callback: () => {
+				if (!this.settings.isPro) {
+					new Notice("Converting Dataview queries is a Premium feature. Add a license key in the settings to unlock it.");
+					return;
+				}
+				new DqlConvertModal(this.app, this).open();
 			},
 		});
 
@@ -314,6 +333,7 @@ export default class BasesPowerPackPlugin extends Plugin {
 	}
 
 	onunload(): void {
+		this.refreshViewsSoon.cancel();
 		if (this.renameFlushTimer !== null) {
 			window.clearTimeout(this.renameFlushTimer);
 			this.renameFlushTimer = null;
@@ -557,7 +577,7 @@ export default class BasesPowerPackPlugin extends Plugin {
 			const first = refusals[0];
 			detail = ` (${missed} couldn't be restored${first ? `: "${first.name}": ${first.reason}` : ""})`;
 		}
-		new Notice(`Undid "${entry.label}" — restored ${ok} note${ok === 1 ? "" : "s"}${detail}.`, missed > 0 ? 8000 : undefined);
+		new Notice(`Undid: ${entry.label} — restored ${ok} note${ok === 1 ? "" : "s"}${detail}.`, missed > 0 ? 8000 : undefined);
 	}
 
 	/** Broken expressions already reported this session, so a re-render doesn't
@@ -567,10 +587,42 @@ export default class BasesPowerPackPlugin extends Plugin {
 	/** Tell the user, once per distinct source, that an expression the view
 	 * depends on doesn't compile (it would otherwise just empty the view). */
 	noticeBrokenExpression(where: string, source: string, error: string, effect = "so it matches nothing"): void {
+		// While the settings tab is open the user is likely mid-typing: every prefix of
+		// an expression is "broken". The field shows the error inline; the Notice waits
+		// for the tab to close (and isn't recorded, so it fires then).
+		if (this.settingsTabOpen) {
+			this.heldExpressionNotice = true;
+			return;
+		}
 		const id = `${where}\u0000${source}`;
 		if (this.reportedExpressionErrors.has(id)) return;
 		this.reportedExpressionErrors.add(id);
 		new Notice(`Bases Power Pack: ${where} has an expression that can't be read, ${effect}: ${source} (${error}).`, 10000);
+	}
+
+	/** True while Power Pack's settings tab is showing (set by the tab itself). */
+	settingsTabOpen = false;
+	/** A broken-expression notice was held back while settings was open. */
+	private heldExpressionNotice = false;
+
+	/** Whether a notice was held since the last call (and reset the flag). */
+	takeHeldExpressionNotice(): boolean {
+		const held = this.heldExpressionNotice;
+		this.heldExpressionNotice = false;
+		return held;
+	}
+
+	/** Active-base problems already reported, keyed by path + reason. */
+	private readonly reportedBaseErrors = new Set<string>();
+
+	/** Say once per distinct problem that the active base can't be used (views show nothing). */
+	noticeBrokenBase(path: string, error: string): void {
+		// Keyed on the kind of problem, not the parser's exact text: editing the file in an
+		// autosaving editor changes "at line 3, column 9" on every save.
+		const id = `${path}\u0000${error.replace(/\s*\(.*$/s, "")}`;
+		if (this.reportedBaseErrors.has(id)) return;
+		this.reportedBaseErrors.add(id);
+		new Notice(`Bases Power Pack: the base "${path}" can't be used because ${error}. The views show nothing until it's fixed or you choose another base.`, 10000);
 	}
 
 	/** Set once the body-read failure notice has been shown this session. */
@@ -721,17 +773,34 @@ export default class BasesPowerPackPlugin extends Plugin {
 					created++;
 				}
 			}
-			this.settings.kanbanGroupBy = "status";
-			this.settings.kanbanQuickAddFolder = folder;
+			// Say what changed instead of silently re-pointing a board the user set up.
+			const changes: string[] = [];
+			if (this.settings.kanbanGroupBy !== "status") {
+				changes.push(`now grouped by status (was "${this.settings.kanbanGroupBy}")`);
+				this.settings.kanbanGroupBy = "status";
+			}
+			if (!this.settings.kanbanQuickAddFolder) this.settings.kanbanQuickAddFolder = folder;
 			await this.saveSettings();
 			await this.activateView(VIEW_TYPE_KANBAN);
 			// Re-render an already-open board so the group-by change shows even on the
 			// idempotent re-run path (no metadata event fires when nothing was created).
 			this.refreshViews();
-			new Notice(
+			// An active base, saved filter or task rows can hide the samples; don't claim
+			// a ready board the user can't see.
+			const hidden =
+				this.settings.isPro &&
+				(this.settings.activeBasePath !== "" || this.settings.activeFilterId !== "" || this.settings.rowSource === "tasks");
+			const parts = [
 				created > 0
-					? `Kanban board ready — added ${created} sample note${created === 1 ? "" : "s"} in "${folder}".`
-					: "Opened your Kanban board (grouped by status)."
+					? `Kanban board ready — added ${created} sample note${created === 1 ? "" : "s"} in "${folder}"`
+					: "Opened your Kanban board",
+				...changes,
+			];
+			new Notice(
+				parts.join(", ") +
+					"." +
+					(hidden ? " Your active base, saved filter or task rows may hide the samples." : ""),
+				hidden || changes.length > 0 ? 8000 : undefined
 			);
 		} catch (error) {
 			new Notice(`Bases Power Pack: could not create the board (${String(error)}).`);
@@ -756,10 +825,24 @@ export default class BasesPowerPackPlugin extends Plugin {
 	 * the metadataCache listener and stack duplicates on every keystroke.
 	 */
 	refreshViews(): void {
+		this.refreshViewsSoon();
+	}
+
+	/**
+	 * Coalesces bursts: a settings text box saves on every keystroke, and each refresh
+	 * re-resolves every open view (a full vault pass on a big vault). Waits for a 200ms
+	 * quiet gap, so typing a filter expression costs one rebuild, not one per letter.
+	 */
+	private readonly refreshViewsSoon = debounce(() => this.refreshViewsNow(), 200, true);
+
+	private refreshViewsNow(): void {
 		for (const viewType of ALL_VIEW_TYPES) {
 			for (const leaf of this.app.workspace.getLeavesOfType(viewType)) {
 				const view = leaf.view as { render?: () => void | Promise<void> };
-				void view.render?.();
+				// A failed background repaint must not vanish as an unhandled rejection.
+				void Promise.resolve(view.render?.()).catch((error: unknown) => {
+					console.error(`Bases Power Pack: refreshing the ${viewType} view failed`, error);
+				});
 			}
 		}
 		// Non-leaf hosts (the native Bases view isn't a workspace leaf, so it's absent from
@@ -821,6 +904,28 @@ export default class BasesPowerPackPlugin extends Plugin {
 		const loaded =
 			data !== null && typeof data === "object" ? (data as Partial<BasesPowerPackSettings>) : {};
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, loaded);
+		// Type guard for EVERY field: a hand-edited or partly corrupted data.json with,
+		// say, a number where a property name belongs would otherwise throw on .trim()
+		// inside a view. The field-specific sanitizers below then refine the values.
+		const defaults = DEFAULT_SETTINGS as unknown as Record<string, unknown>;
+		const target = this.settings as unknown as Record<string, unknown>;
+		for (const [key, fallback] of Object.entries(defaults)) {
+			let value = target[key];
+			// An older or hand-edited file may hold a number as text ("20"): keep it.
+			if (typeof fallback === "number" && typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) {
+				value = Number(value);
+				target[key] = value;
+			}
+			const ok = Array.isArray(fallback)
+				? Array.isArray(value)
+				: fallback !== null && typeof fallback === "object"
+					? value !== null && typeof value === "object" && !Array.isArray(value)
+					: typeof fallback === "number"
+						? typeof value === "number" && Number.isFinite(value)
+						: typeof value === typeof fallback;
+			// Defaults are cloned so a later in-place edit can't mutate DEFAULT_SETTINGS.
+			if (!ok || value === fallback) target[key] = structuredClone(fallback);
+		}
 		// The purchase URL is not a user setting, but it was persisted into data.json
 		// by every save, so an early install would keep serving a retired link
 		// (a placeholder store URL, then a README anchor) forever. Always use the

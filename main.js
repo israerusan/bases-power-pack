@@ -2327,12 +2327,6 @@ var FolderSuggest = class extends import_obsidian.AbstractInputSuggest {
   }
 };
 
-// src/views/kanbanView.ts
-var import_obsidian7 = require("obsidian");
-
-// src/views/abstractView.ts
-var import_obsidian5 = require("obsidian");
-
 // src/engine/expression.ts
 var OPERATORS = [
   "===",
@@ -3124,118 +3118,6 @@ function evaluateSafe(source, scope) {
   }
 }
 
-// src/query/gantt.ts
-function toDayNumber(value) {
-  if (!value) return null;
-  const iso = String(value).slice(0, 10);
-  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  let ms;
-  if (m) {
-    const y = Number(m[1]);
-    const mo = Number(m[2]) - 1;
-    const day = Number(m[3]);
-    ms = Date.UTC(y, mo, day);
-    const d = new Date(ms);
-    if (d.getUTCFullYear() !== y || d.getUTCMonth() !== mo || d.getUTCDate() !== day) return null;
-  } else {
-    const d = new Date(String(value));
-    if (Number.isNaN(d.getTime())) return null;
-    ms = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
-  }
-  return Math.floor(ms / 864e5);
-}
-function dayNumberToIso(day) {
-  const d = new Date(day * 864e5);
-  const y = d.getUTCFullYear();
-  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
-  const dd = String(d.getUTCDate()).padStart(2, "0");
-  return `${y}-${m}-${dd}`;
-}
-function shiftIso(value, deltaDays) {
-  const dn = toDayNumber(value);
-  if (dn === null) return value != null ? value : "";
-  return dayNumberToIso(dn + deltaDays);
-}
-function moveBarDates(start, end, deltaDays) {
-  return {
-    start: shiftIso(start, deltaDays),
-    end: end && toDayNumber(end) !== null ? shiftIso(end, deltaDays) : null
-  };
-}
-function resizeBarEnd(start, end, deltaDays) {
-  const startDay = toDayNumber(start);
-  const base = end && toDayNumber(end) !== null ? end : start;
-  const baseDay = toDayNumber(base);
-  if (startDay === null || baseDay === null) return end != null ? end : start;
-  const next = Math.max(startDay, baseDay + deltaDays);
-  return dayNumberToIso(next);
-}
-function pxToDays(px, dayWidthPx) {
-  if (!Number.isFinite(dayWidthPx) || dayWidthPx <= 0) return 0;
-  return Math.round(px / dayWidthPx);
-}
-function normalizeProgress(raw) {
-  if (raw === void 0 || raw === null) return null;
-  if (typeof raw === "string" && raw.trim() === "") return null;
-  const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : NaN;
-  if (!Number.isFinite(n)) return null;
-  const pct = n > 0 && n <= 1 ? n * 100 : n;
-  return Math.max(0, Math.min(100, pct));
-}
-function buildGantt(input, defaultSpanDays = 1, maxDays = 120) {
-  const bars = [];
-  let skipped = 0;
-  for (const row of input) {
-    const startDay = toDayNumber(row.start);
-    if (startDay === null) {
-      skipped++;
-      continue;
-    }
-    let endDay = toDayNumber(row.end);
-    if (endDay === null || endDay < startDay) endDay = startDay + Math.max(0, defaultSpanDays - 1);
-    bars.push({
-      id: row.id,
-      name: row.name,
-      startIndex: 0,
-      span: endDay - startDay + 1,
-      startDate: dayNumberToIso(startDay),
-      endDate: dayNumberToIso(endDay),
-      startDay,
-      endDay
-    });
-  }
-  if (bars.length === 0) return { days: [], bars: [], skipped, offAxis: 0 };
-  let minDay = bars[0].startDay;
-  let maxEnd = bars[0].endDay;
-  for (const b of bars) {
-    if (b.startDay < minDay) minDay = b.startDay;
-    if (b.endDay > maxEnd) maxEnd = b.endDay;
-  }
-  const maxDay = Math.min(maxEnd, minDay + maxDays - 1);
-  const days = [];
-  for (let d = minDay; d <= maxDay; d++) days.push(dayNumberToIso(d));
-  let offAxis = 0;
-  const finalBars = [];
-  for (const b of bars) {
-    if (b.startDay > maxDay) {
-      offAxis++;
-      continue;
-    }
-    const startIndex = b.startDay - minDay;
-    const clampedSpan = Math.min(b.span, maxDay - b.startDay + 1);
-    finalBars.push({
-      id: b.id,
-      name: b.name,
-      startIndex,
-      span: Math.max(1, clampedSpan),
-      startDate: b.startDate,
-      endDate: b.endDate
-    });
-  }
-  finalBars.sort((a, b) => a.startIndex - b.startIndex || a.name.localeCompare(b.name));
-  return { days, bars: finalBars, skipped, offAxis };
-}
-
 // src/query/search.ts
 function normalize(value) {
   return toStr(value).trim().toLocaleLowerCase();
@@ -3279,708 +3161,11 @@ function filterRowsByText(rows, query) {
   return rows.filter((row) => rowMatchesCompiled(row, tokens, []));
 }
 
-// src/query/ranking.ts
-var RANK_STEP = 1e3;
-var MIN_GAP = 1e-6;
-function parseRank(value) {
-  if (value === void 0 || value === null || value === "") return null;
-  if (typeof value === "number") return Number.isFinite(value) ? value : null;
-  const n = toNumber(value);
-  return Number.isFinite(n) ? n : null;
-}
-function rankBetween(before, after) {
-  if (before === null && after === null) return 0;
-  if (before === null) return after - RANK_STEP;
-  if (after === null) return before + RANK_STEP;
-  if (after - before < MIN_GAP) return null;
-  return before + (after - before) / 2;
-}
-function renormalizedRanks(count2, step = RANK_STEP) {
-  const out = [];
-  for (let i = 0; i < count2; i++) out.push(i * step);
-  return out;
-}
-function planReorder(ordered, movedId, targetIndex) {
-  var _a;
-  const moved = (_a = ordered.find((i) => i.id === movedId)) != null ? _a : { id: movedId, rank: null };
-  const rest = ordered.filter((i) => i.id !== movedId);
-  const index = Math.max(0, Math.min(targetIndex, rest.length));
-  const newOrder = [...rest.slice(0, index), moved, ...rest.slice(index)];
-  if (newOrder.length === ordered.length && newOrder.every((it, i) => it.id === ordered[i].id)) return [];
-  const before = index > 0 ? newOrder[index - 1] : null;
-  const after = index < newOrder.length - 1 ? newOrder[index + 1] : null;
-  const beforeOk = before === null || before.rank !== null;
-  const afterOk = after === null || after.rank !== null;
-  if (beforeOk && afterOk) {
-    const candidate = rankBetween(before ? before.rank : null, after ? after.rank : null);
-    if (candidate !== null && (before === null || before.rank < candidate) && (after === null || candidate < after.rank)) {
-      if (moved.rank === candidate) return [];
-      return [{ id: movedId, rank: candidate }];
-    }
-  }
-  return rankWritesFor(newOrder, index);
-}
-function rankWritesFor(newOrder, index) {
-  let lastRanked = -1;
-  let highest = -Infinity;
-  newOrder.forEach((item, i) => {
-    if (i === index || item.rank === null) return;
-    lastRanked = i;
-    highest = Math.max(highest, item.rank);
-  });
-  const prefixRanked = newOrder.slice(0, Math.max(0, lastRanked + 1)).every((it, i) => i === index || it.rank !== null);
-  const writes = [];
-  if (index > lastRanked && prefixRanked) {
-    const base = lastRanked >= 0 ? highest : -RANK_STEP;
-    for (let i = lastRanked + 1; i <= index; i++) {
-      const rank = base + (i - lastRanked) * RANK_STEP;
-      if (newOrder[i].rank !== rank) writes.push({ id: newOrder[i].id, rank });
-    }
-    return writes;
-  }
-  const end = Math.max(index, lastRanked);
-  const ranks = renormalizedRanks(end + 1);
-  for (let i = 0; i <= end; i++) {
-    if (newOrder[i].rank !== ranks[i]) writes.push({ id: newOrder[i].id, rank: ranks[i] });
-  }
-  return writes;
-}
+// src/views/kanbanView.ts
+var import_obsidian7 = require("obsidian");
 
-// src/query/kanban.ts
-function isRowDone(row, statusProp, doneValue) {
-  const dv = (doneValue || "").trim().toLowerCase();
-  if (dv && toStr(row.scope.get(statusProp)).trim().toLowerCase() === dv) return true;
-  return toBool(row.scope.get("done"));
-}
-var KANBAN_SORTS = ["manual", "rank", "name-asc", "name-desc", "due-asc", "priority-desc", "mtime-desc"];
-function buildKanbanColumns(rows, options) {
-  var _a, _b, _c, _d;
-  const groupBy = options.groupBy || "status";
-  const search = toStr((_a = options.search) != null ? _a : "").trim();
-  const hidden = normalize2(options.hideColumn);
-  const columns = /* @__PURE__ */ new Map();
-  for (const row of rows) {
-    const columnName = toStr(row.scope.get(groupBy));
-    if (!columnName) continue;
-    if (hidden && normalize2(columnName) === hidden) continue;
-    if (search && !matchesSearch(row, search, columnName)) continue;
-    if (!columns.has(columnName)) columns.set(columnName, []);
-    (_b = columns.get(columnName)) == null ? void 0 : _b.push(row);
-  }
-  if (!search) {
-    for (const name of (_c = options.extraColumns) != null ? _c : []) {
-      const clean = name.trim();
-      if (!clean || columns.has(clean)) continue;
-      if (hidden && normalize2(clean) === hidden) continue;
-      columns.set(clean, []);
-    }
-  }
-  const entries = Array.from(columns.entries());
-  const order = (_d = options.columnOrder) != null ? _d : [];
-  if (order.length > 0) {
-    const rank = new Map(order.map((name, index) => [name, index]));
-    entries.sort((a, b) => {
-      var _a2, _b2;
-      return ((_a2 = rank.get(a[0])) != null ? _a2 : Infinity) - ((_b2 = rank.get(b[0])) != null ? _b2 : Infinity);
-    });
-  }
-  return entries.map(([name, items]) => {
-    var _a2;
-    return {
-      name,
-      rows: sortRows(items, (_a2 = options.sortBy) != null ? _a2 : "manual", options.rankProp || "rank")
-    };
-  });
-}
-function buildBoardModel(rows, options) {
-  const columns = buildKanbanColumns(rows, options);
-  const groupBy = options.groupBy || "status";
-  const trueMembership = /* @__PURE__ */ new Map();
-  for (const row of rows) {
-    const name = toStr(row.scope.get(groupBy));
-    if (!name) continue;
-    if (!trueMembership.has(name)) trueMembership.set(name, []);
-    trueMembership.get(name).push(row);
-  }
-  return {
-    columns,
-    visibleRows: columns.flatMap((column) => column.rows),
-    displayColumns: new Map(columns.map((column) => [column.name, column.rows])),
-    trueMembership,
-    orderedNames: columns.map((column) => column.name)
-  };
-}
-function reorderColumns(order, moved, target) {
-  if (moved === target) return [...order];
-  const without = order.filter((name) => name !== moved);
-  const targetIndex = without.indexOf(target);
-  if (targetIndex === -1) return [...order];
-  without.splice(targetIndex, 0, moved);
-  return without;
-}
-function columnHue(name) {
-  let hash = 0;
-  for (let i = 0; i < name.length; i++) {
-    hash = hash * 31 + name.charCodeAt(i) >>> 0;
-  }
-  return hash % 360;
-}
-function matchesSearch(row, search, columnName) {
-  return rowMatchesText(row, search, [columnName]);
-}
-function sortKanbanColumn(rows, sortBy, rankProp) {
-  return sortRows(rows, sortBy, rankProp);
-}
-function rowMatchesKanbanSearch(row, search, columnName) {
-  return matchesSearch(row, search, columnName);
-}
-function sortRows(rows, sortBy, rankProp) {
-  const copy = [...rows];
-  if (sortBy === "manual" || sortBy === "rank") {
-    copy.sort((a, b) => compareRankValue(a.scope.get(rankProp), b.scope.get(rankProp)));
-    return copy;
-  }
-  copy.sort((a, b) => compareRows(a, b, sortBy, rankProp));
-  return copy;
-}
-function compareRows(a, b, sortBy, rankProp) {
-  switch (sortBy) {
-    case "rank":
-      return compareRankValue(a.scope.get(rankProp), b.scope.get(rankProp)) || compareText(a.name, b.name);
-    case "name-asc":
-      return compareText(a.name, b.name);
-    case "name-desc":
-      return compareText(b.name, a.name);
-    case "due-asc":
-      return compareDateValue(a.scope.get("due"), b.scope.get("due")) || compareText(a.name, b.name);
-    case "priority-desc":
-      return comparePriorityValue(a.scope.get("priority"), b.scope.get("priority")) || compareText(a.name, b.name);
-    case "mtime-desc":
-      return compareNumberValue(b.scope.get("file.mtime"), a.scope.get("file.mtime")) || compareText(a.name, b.name);
-    default:
-      return 0;
-  }
-}
-function compareText(a, b) {
-  return a.localeCompare(b, void 0, { sensitivity: "base" });
-}
-function compareRankValue(a, b) {
-  const av = parseRank(a);
-  const bv = parseRank(b);
-  if (av === null && bv === null) return 0;
-  if (av === null) return 1;
-  if (bv === null) return -1;
-  return av - bv;
-}
-function compareRowsByRank(a, b, rankProp) {
-  return compareRankValue(a.scope.get(rankProp), b.scope.get(rankProp));
-}
-function compareNumberValue(a, b) {
-  const av = numberOrNull(a);
-  const bv = numberOrNull(b);
-  if (av === null && bv === null) return 0;
-  if (av === null) return 1;
-  if (bv === null) return -1;
-  return av - bv;
-}
-function compareDateValue(a, b) {
-  const av = timeOrNull(a);
-  const bv = timeOrNull(b);
-  if (av === null && bv === null) return 0;
-  if (av === null) return 1;
-  if (bv === null) return -1;
-  return av - bv;
-}
-function timeOrNull(value) {
-  if (typeof value !== "string" || !value.trim()) return null;
-  const time = Date.parse(value);
-  return Number.isFinite(time) ? time : null;
-}
-function comparePriorityValue(a, b) {
-  const la = priorityLevel(a);
-  const lb = priorityLevel(b);
-  if (la !== null && lb !== null) return lb - la;
-  if (la !== null) return -1;
-  if (lb !== null) return 1;
-  const na = numberOrNull(a);
-  const nb = numberOrNull(b);
-  if (na === null && nb === null) return 0;
-  if (na === null) return 1;
-  if (nb === null) return -1;
-  return nb - na;
-}
-function priorityLevel(value) {
-  const cls = priorityClass(value);
-  if (cls === "is-p-high") return 3;
-  if (cls === "is-p-med") return 2;
-  if (cls === "is-p-low") return 1;
-  return null;
-}
-function numberOrNull(value) {
-  if (value === void 0 || value === null || value === "") return null;
-  const n = toNumber(value);
-  return Number.isFinite(n) ? n : null;
-}
-function dueStatus(iso, today, soonDays = 2) {
-  if (!iso) return null;
-  const da = toDayNumber(iso);
-  const db = toDayNumber(today);
-  if (da === null || db === null) return null;
-  const diff = da - db;
-  if (diff < 0) return "overdue";
-  if (diff <= soonDays) return "soon";
-  return null;
-}
-var PRIORITY_LEVELS = [
-  { cls: "is-p-high", values: ["high", "highest", "urgent", "critical", "p0", "p1"] },
-  { cls: "is-p-med", values: ["medium", "med", "normal", "p2"] },
-  { cls: "is-p-low", values: ["low", "lowest", "minor", "p3", "p4"] }
-];
-function priorityClass(value) {
-  const v = toStr(value).trim().toLocaleLowerCase();
-  if (!v) return null;
-  for (const level of PRIORITY_LEVELS) {
-    if (level.values.includes(v)) return level.cls;
-  }
-  return null;
-}
-function formatCardField(row, field) {
-  const value = row.scope.get(field);
-  if (value === void 0 || value === null || value === "") return null;
-  if (Array.isArray(value)) {
-    const parts = value.map((item) => toStr(item)).filter(Boolean);
-    return parts.length > 0 ? parts.join(", ") : null;
-  }
-  return toStr(value) || null;
-}
-function normalize2(value) {
-  return toStr(value).trim().toLocaleLowerCase();
-}
-var hasOwnKey2 = (m, k) => Object.prototype.hasOwnProperty.call(m, k);
-function renameColumnSettings(maps, groupBy, from, to) {
-  const move = (m) => {
-    const toPrior = hasOwnKey2(m, to) ? { had: true, value: m[to] } : { had: false };
-    if (!hasOwnKey2(m, from)) return { moved: false, toPrior };
-    m[to] = m[from];
-    delete m[from];
-    return { moved: true, toPrior };
-  };
-  const record = {
-    groupBy,
-    from,
-    to,
-    slots: {
-      colors: move(maps.kanbanColorOverrides),
-      wip: move(maps.kanbanWipLimits),
-      collapsed: move(maps.kanbanCollapsedColumns)
-    },
-    order: { fromIndex: -1, toBefore: false },
-    extra: { fromIndex: -1, toBefore: false }
-  };
-  const order = maps.kanbanColumnOrder[groupBy];
-  if (order) {
-    record.order = { fromIndex: order.indexOf(from), toBefore: order.includes(to) };
-    maps.kanbanColumnOrder[groupBy] = dedupe(order.map((n) => n === from ? to : n));
-  }
-  const extra = maps.kanbanExtraColumns[groupBy];
-  if (extra && extra.includes(from)) {
-    record.extra = { fromIndex: extra.indexOf(from), toBefore: extra.includes(to) };
-    maps.kanbanExtraColumns[groupBy] = dedupe(extra.map((n) => n === from ? to : n));
-  }
-  return record;
-}
-function undoColumnRename(maps, record, outcome) {
-  if (outcome.total > 0 && outcome.restored === 0) return false;
-  const { from, to, groupBy } = record;
-  const back = (m, slot) => {
-    if (!slot.moved) return;
-    if (!hasOwnKey2(m, from) && hasOwnKey2(m, to)) m[from] = m[to];
-    if (slot.toPrior.had) m[to] = slot.toPrior.value;
-    else delete m[to];
-  };
-  back(maps.kanbanColorOverrides, record.slots.colors);
-  back(maps.kanbanWipLimits, record.slots.wip);
-  back(maps.kanbanCollapsedColumns, record.slots.collapsed);
-  const list = (names, info) => {
-    let out = [...names];
-    if (!out.includes(from)) {
-      const at = out.indexOf(to);
-      if (!info.toBefore && at >= 0) out[at] = from;
-      else out.splice(Math.min(info.fromIndex, out.length), 0, from);
-    }
-    if (!info.toBefore) out = out.filter((n) => n !== to);
-    return dedupe(out);
-  };
-  const order = maps.kanbanColumnOrder[groupBy];
-  if (order && record.order.fromIndex >= 0) maps.kanbanColumnOrder[groupBy] = list(order, record.order);
-  const extra = maps.kanbanExtraColumns[groupBy];
-  if (extra && record.extra.fromIndex >= 0) maps.kanbanExtraColumns[groupBy] = list(extra, record.extra);
-  return true;
-}
-function dedupe(names) {
-  return [...new Set(names)];
-}
-
-// src/query/dates.ts
-function toIsoDateKey(value) {
-  if (value === void 0 || value === null || value === "") return null;
-  const raw = toStr(value);
-  const head = raw.slice(0, 10);
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(head);
-  if (m) {
-    const y = Number(m[1]);
-    const mo = Number(m[2]);
-    const day = Number(m[3]);
-    const dt = new Date(y, mo - 1, day);
-    return dt.getFullYear() === y && dt.getMonth() === mo - 1 && dt.getDate() === day ? head : null;
-  }
-  const d = new Date(raw);
-  if (Number.isNaN(d.getTime())) return null;
-  const yy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${yy}-${mm}-${dd}`;
-}
-function rescheduleDateValue(original, newIso) {
-  if (original instanceof Date) return newIso;
-  const raw = original === void 0 || original === null ? "" : toStr(original);
-  const m = raw.match(/^\d{4}-\d{2}-\d{2}(.*)$/);
-  const suffix = m ? m[1] : "";
-  if (/^T00:00(:00)?(\.0+)?Z$/.test(suffix)) return newIso;
-  return newIso + suffix;
-}
-function weekdayOf(dayNumber) {
-  return (dayNumber % 7 + 7 + 4) % 7;
-}
-function startOfWeekIso(iso, weekStartsOn = 0) {
-  const dn = toDayNumber(iso);
-  if (dn === null) return iso;
-  const offset = (weekdayOf(dn) - weekStartsOn + 7) % 7;
-  return dayNumberToIso(dn - offset);
-}
-function weekKeys(iso, weekStartsOn = 0) {
-  const start = startOfWeekIso(iso, weekStartsOn);
-  const keys = [];
-  for (let i = 0; i < 7; i++) keys.push(shiftIso(start, i));
-  return keys;
-}
-function todayIso(now = /* @__PURE__ */ new Date()) {
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, "0");
-  const d = String(now.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-function dayLabel(iso) {
-  const dn = toDayNumber(iso);
-  if (dn === null) return iso;
-  const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-  const day = Number(iso.slice(8, 10));
-  return `${names[weekdayOf(dn)]} ${day}`;
-}
-
-// src/query/feed.ts
-var EPOCH_MS_FLOOR = 1e11;
-var FEED_GRANULARITIES = ["day", "week", "month"];
-var MONTHS = [
-  "January",
-  "February",
-  "March",
-  "April",
-  "May",
-  "June",
-  "July",
-  "August",
-  "September",
-  "October",
-  "November",
-  "December"
-];
-var WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-function feedDateOf(row, dateProp) {
-  const value = row.scope.get(dateProp);
-  if (typeof value === "number" && Number.isFinite(value) && Math.abs(value) >= EPOCH_MS_FLOOR) {
-    return epochToIso(value);
-  }
-  return toIsoDateKey(value);
-}
-function feedTimeOf(row, dateProp) {
-  const value = row.scope.get(dateProp);
-  if (typeof value === "number" && Number.isFinite(value) && Math.abs(value) >= EPOCH_MS_FLOOR) return value;
-  const t = Date.parse(toStr(value));
-  return Number.isFinite(t) ? t : 0;
-}
-function epochToIso(ms) {
-  const d = new Date(ms);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-function sectionKeyFor(iso, granularity) {
-  var _a;
-  if (granularity === "month") {
-    const key = iso.slice(0, 7);
-    const [y, m] = key.split("-");
-    const monthName = (_a = MONTHS[Number(m) - 1]) != null ? _a : m;
-    return { key, label: `${monthName} ${y}` };
-  }
-  if (granularity === "week") {
-    const key = startOfWeekIso(iso);
-    return { key, label: `Week of ${shortDate(key)}` };
-  }
-  return { key: iso, label: longDate(iso) };
-}
-function shortDate(iso) {
-  var _a, _b;
-  const m = Number(iso.slice(5, 7));
-  const day = Number(iso.slice(8, 10));
-  const monthName = (_b = (_a = MONTHS[m - 1]) == null ? void 0 : _a.slice(0, 3)) != null ? _b : String(m);
-  return `${monthName} ${day}`;
-}
-function longDate(iso) {
-  const dn = toDayNumber(iso);
-  const wd = dn === null ? "" : `${WEEKDAYS[weekdayOf(dn)]}, `;
-  return `${wd}${shortDate(iso)} ${iso.slice(0, 4)}`;
-}
-function buildFeed(rows, opts) {
-  var _a;
-  const order = (_a = opts.order) != null ? _a : "desc";
-  const undated = [];
-  const buckets = /* @__PURE__ */ new Map();
-  for (const row of rows) {
-    const iso = feedDateOf(row, opts.dateProp);
-    if (iso === null) {
-      undated.push(row);
-      continue;
-    }
-    const { key, label } = sectionKeyFor(iso, opts.granularity);
-    let bucket = buckets.get(key);
-    if (!bucket) {
-      bucket = { label, entries: [] };
-      buckets.set(key, bucket);
-    }
-    bucket.entries.push({ row, t: feedTimeOf(row, opts.dateProp) });
-  }
-  const dir = order === "asc" ? 1 : -1;
-  const sections = Array.from(buckets.entries()).sort((a, b) => dir * a[0].localeCompare(b[0])).map(([key, bucket]) => ({
-    key,
-    label: bucket.label,
-    // Within a bucket, order by exact time (newest first by default) so an
-    // activity feed reads chronologically, not alphabetically; ties by name.
-    rows: bucket.entries.sort((a, b) => dir * (a.t - b.t) || a.row.name.localeCompare(b.row.name)).map((e) => e.row)
-  }));
-  undated.sort((a, b) => a.name.localeCompare(b.name));
-  return { sections, undated };
-}
-
-// src/query/export.ts
-function exportCell(row, field) {
-  if (field === "name" || field === "file.name") return row.name;
-  if (field === "path" || field === "file.path") return row.id;
-  const value = row.scope.get(field);
-  if (value === void 0 || value === null) return "";
-  if ((field === "file.mtime" || field === "file.ctime") && typeof value === "number" && Number.isFinite(value)) {
-    return epochToIso(value);
-  }
-  if (Array.isArray(value)) return value.map((v) => toStr(v)).filter(Boolean).join("; ");
-  return toStr(value);
-}
-function mdCell(value) {
-  return value.replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
-}
-function csvCell(value) {
-  const guarded = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
-  return `"${guarded.replace(/"/g, '""')}"`;
-}
-function buildMarkdownTable(rows, fields) {
-  const cols = fields.length > 0 ? fields : ["name"];
-  const header = `| ${cols.map(mdCell).join(" | ")} |`;
-  const divider = `| ${cols.map(() => "---").join(" | ")} |`;
-  const body = rows.map((row) => `| ${cols.map((f) => mdCell(exportCell(row, f))).join(" | ")} |`);
-  return [header, divider, ...body].join("\n");
-}
-function buildCsv(rows, fields) {
-  const cols = fields.length > 0 ? fields : ["name"];
-  const header = cols.map(csvCell).join(",");
-  const body = rows.map((row) => cols.map((f) => csvCell(exportCell(row, f))).join(","));
-  return [header, ...body].join("\r\n");
-}
-function buildMarkdownBoard(columns, fields) {
-  const blocks = [];
-  for (const column of columns) {
-    const lines = [`## ${column.name}`, ""];
-    if (column.rows.length === 0) {
-      lines.push("_(empty)_");
-    } else {
-      for (const row of column.rows) {
-        const details = fields.map((f) => ({ f, v: exportCell(row, f) })).filter((d) => d.v !== "").map((d) => `${d.f}: ${mdCell(d.v)}`);
-        const suffix = details.length > 0 ? ` \u2014 ${details.join(", ")}` : "";
-        lines.push(`- [ ] ${mdCell(row.name)}${suffix}`);
-      }
-    }
-    blocks.push(lines.join("\n"));
-  }
-  return blocks.join("\n\n");
-}
-function pivotHeader(model, rowProp, colProp) {
-  return [`${rowProp} \\ ${colProp}`, ...model.colKeys, "Total"];
-}
-function pivotRows(model) {
-  const body = model.rowKeys.map((rowKey, ri) => [rowKey, ...model.cells[ri], model.rowTotals[ri]]);
-  const totals = ["Total", ...model.colTotals, model.grandTotal];
-  return [...body, totals];
-}
-function pivotToCsv(model, rowProp, colProp) {
-  const header = pivotHeader(model, rowProp, colProp).map(csvCell).join(",");
-  const rows = pivotRows(model).map((r) => r.map(csvCell).join(","));
-  return [header, ...rows].join("\r\n");
-}
-function pivotToMarkdownTable(model, rowProp, colProp) {
-  const header = pivotHeader(model, rowProp, colProp);
-  const headerLine = `| ${header.map(mdCell).join(" | ")} |`;
-  const divider = `| ${header.map(() => "---").join(" | ")} |`;
-  const body = pivotRows(model).map((r) => `| ${r.map((c) => mdCell(c)).join(" | ")} |`);
-  return [headerLine, divider, ...body].join("\n");
-}
-
-// src/query/rollup.ts
-var AGGREGATIONS = [
-  "count",
-  "sum",
-  "avg",
-  "min",
-  "max",
-  "unique",
-  "filled",
-  "empty",
-  "range"
-];
-function isEmpty2(v) {
-  if (v === null || v === void 0) return true;
-  if (typeof v === "string") return v.trim().length === 0;
-  if (Array.isArray(v)) return v.length === 0;
-  return false;
-}
-function computeRollup(rollup, rows) {
-  const values = rows.map((r) => evaluateSafe(rollup.expression, r.scope));
-  if (rollup.aggregation === "range") {
-    const nums = numeric2(values);
-    return nums.length ? `${formatNumber(arrMin(nums))}\u2013${formatNumber(arrMax(nums))}` : "\u2014";
-  }
-  const n = aggregateNumber(rollup.aggregation, values);
-  return n === null ? "\u2014" : formatNumber(n);
-}
-function aggregateNumber(aggregation, values) {
-  switch (aggregation) {
-    case "count":
-      return values.length;
-    case "filled":
-      return values.filter((v) => !isEmpty2(v)).length;
-    case "empty":
-      return values.filter(isEmpty2).length;
-    case "unique":
-      return new Set(values.filter((v) => !isEmpty2(v)).map(toStr)).size;
-    case "sum":
-      return numeric2(values).reduce((s, n) => s + n, 0);
-    case "avg": {
-      const nums = numeric2(values);
-      return nums.length ? nums.reduce((s, n) => s + n, 0) / nums.length : null;
-    }
-    case "min": {
-      const nums = numeric2(values);
-      return nums.length ? arrMin(nums) : null;
-    }
-    case "max": {
-      const nums = numeric2(values);
-      return nums.length ? arrMax(nums) : null;
-    }
-    case "range": {
-      const nums = numeric2(values);
-      return nums.length ? arrMax(nums) - arrMin(nums) : null;
-    }
-  }
-}
-function aggregateRows(aggregation, rows, expression) {
-  return aggregateNumber(aggregation, rows.map((r) => evaluateSafe(expression, r.scope)));
-}
-function numeric2(values) {
-  return values.map(arithNumber).filter((n) => !Number.isNaN(n));
-}
-function arrMin(nums) {
-  return nums.reduce((m, n) => n < m ? n : m);
-}
-function arrMax(nums) {
-  return nums.reduce((m, n) => n > m ? n : m);
-}
-function formatNumber(n) {
-  if (!Number.isFinite(n)) return "\u2014";
-  return String(Math.round(n * 100) / 100);
-}
-
-// src/views/viewChrome.ts
-function renderSearchControl(container, current, onInput) {
-  const wrap = container.createDiv({ cls: "bpp-lite-control" });
-  const input = wrap.createEl("input", {
-    type: "search",
-    cls: "bpp-lite-input",
-    placeholder: "Filter notes\u2026",
-    attr: { "aria-label": "Search" }
-  });
-  input.value = current;
-  input.addEventListener("input", () => onInput(input.value));
-  return input;
-}
-function renderSelect(container, label, options, current, onChange) {
-  const wrap = container.createDiv({ cls: "bpp-lite-control" });
-  wrap.createSpan({ cls: "bpp-muted", text: label });
-  const select = wrap.createEl("select", { cls: "bpp-lite-select dropdown" });
-  for (const opt of options) {
-    const optionEl = select.createEl("option", { text: opt.label, value: opt.value });
-    if (opt.value === current) optionEl.selected = true;
-  }
-  select.addEventListener("change", () => onChange(select.value));
-  return select;
-}
-function renderPropertySelect(container, label, keys, current, onChange) {
-  const values = keys.includes(current) ? keys : [current, ...keys];
-  return renderSelect(
-    container,
-    label,
-    values.map((k) => ({ value: k, label: k })),
-    current,
-    onChange
-  );
-}
-function renderContextControls(container, plugin, resolved, onChange) {
-  const bar = container.createDiv({ cls: "bpp-context" });
-  bar.createSpan({
-    cls: "bpp-muted",
-    text: resolved.baseLabel ? `Base: ${resolved.baseLabel}` : "Base: all notes"
-  });
-  if (!plugin.settings.isPro) return;
-  const filters = plugin.settings.savedFilters;
-  if (filters.length === 0) return;
-  bar.createSpan({ cls: "bpp-muted bpp-context-filter-label", text: "Filter:" });
-  const select = bar.createEl("select", { cls: "bpp-filter-select dropdown" });
-  select.createEl("option", { text: "None", value: "" });
-  for (const f of filters) {
-    const opt = select.createEl("option", { text: f.name, value: f.id });
-    if (f.id === plugin.settings.activeFilterId) opt.selected = true;
-  }
-  select.addEventListener("change", () => {
-    plugin.settings.activeFilterId = select.value;
-    void plugin.saveSettings().then(onChange);
-  });
-}
-function renderRollupBar(container, plugin, rows) {
-  if (!plugin.settings.isPro || plugin.settings.rollups.length === 0) return;
-  const bar = container.createDiv({ cls: "bpp-rollup-bar" });
-  for (const rollup of plugin.settings.rollups) {
-    const chip = bar.createDiv({ cls: "bpp-rollup" });
-    chip.createSpan({ cls: "bpp-rollup-label", text: rollup.label || rollup.aggregation });
-    chip.createSpan({ cls: "bpp-rollup-value", text: computeRollup(rollup, rows) });
-  }
-}
+// src/views/abstractView.ts
+var import_obsidian5 = require("obsidian");
 
 // src/views/rowActions.ts
 var import_obsidian4 = require("obsidian");
@@ -4805,6 +3990,53 @@ function normalizeColorRules(raw) {
   return out;
 }
 
+// src/query/filter.ts
+function evaluateFilter(node, scope) {
+  if (node === null || node === void 0) return true;
+  if (typeof node === "string") {
+    if (node.trim().length === 0) return true;
+    return toBool(evaluateSafe(node, scope));
+  }
+  if (Array.isArray(node)) {
+    return node.every((child) => evaluateFilter(child, scope));
+  }
+  if ("and" in node && Array.isArray(node.and)) {
+    return node.and.every((child) => evaluateFilter(child, scope));
+  }
+  if ("or" in node && Array.isArray(node.or)) {
+    if (node.or.length === 0) return true;
+    return node.or.some((child) => evaluateFilter(child, scope));
+  }
+  if ("not" in node) {
+    if (node.not === null || node.not === void 0) return true;
+    return !evaluateFilter(node.not, scope);
+  }
+  return true;
+}
+function filterNodeError(node) {
+  if (node === null || node === void 0 || typeof node === "string") return null;
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const error = filterNodeError(child);
+      if (error) return error;
+    }
+    return null;
+  }
+  if (typeof node !== "object") return `a filter condition must be text, not ${typeof node === "number" ? "a number" : typeof node}`;
+  const keys = Object.keys(node);
+  if (keys.length === 0) return null;
+  if (keys.length !== 1 || !["and", "or", "not"].includes(keys[0])) {
+    const shown = keys.length === 0 ? "an empty group" : `"${keys.join('", "')}"`;
+    return `its filters use ${shown} where "and", "or" or "not" was expected`;
+  }
+  const record = node;
+  const key = keys[0];
+  if (key === "not") return filterNodeError(record.not);
+  if (record[key] === null || record[key] === void 0) return null;
+  if (!Array.isArray(record[key])) return `its "${key}" filter must be a list of conditions`;
+  return filterNodeError(record[key]);
+}
+
 // src/views/viewData.ts
 var import_obsidian2 = require("obsidian");
 
@@ -4964,7 +4196,7 @@ function collectInlineFields(fields) {
   const out = {};
   const repeated = /* @__PURE__ */ new Set();
   for (const f of fields) {
-    if (!hasOwnKey3(out, f.key)) {
+    if (!hasOwnKey2(out, f.key)) {
       setOwn(out, f.key, f.value);
       continue;
     }
@@ -4979,11 +4211,11 @@ function collectInlineFields(fields) {
 function addLowercaseAliases(fields) {
   for (const [key, value] of Object.entries(fields)) {
     const lower = key.toLowerCase();
-    if (lower !== key && !hasOwnKey3(fields, lower)) setOwn(fields, lower, value);
+    if (lower !== key && !hasOwnKey2(fields, lower)) setOwn(fields, lower, value);
   }
   return fields;
 }
-function hasOwnKey3(obj, key) {
+function hasOwnKey2(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
 }
 function setOwn(obj, key, value) {
@@ -5150,12 +4382,12 @@ function mergeSpans(spans) {
 function readTaskFields(text) {
   const fields = {};
   for (const f of scanLineFieldSpans(text)) {
-    if (f.wrapper !== "line" && !hasOwnKey3(fields, f.key)) setOwn(fields, f.key, f.value);
+    if (f.wrapper !== "line" && !hasOwnKey2(fields, f.key)) setOwn(fields, f.key, f.value);
   }
   for (const span of emojiSpans(text)) {
-    if (!hasOwnKey3(fields, span.key)) setOwn(fields, span.key, span.value);
+    if (!hasOwnKey2(fields, span.key)) setOwn(fields, span.key, span.value);
   }
-  if (!hasOwnKey3(fields, "priority")) {
+  if (!hasOwnKey2(fields, "priority")) {
     const p = linePriority(text);
     if (p) fields.priority = p.value;
   }
@@ -5380,7 +4612,7 @@ function spliceTaskLine(data, ref, writes, expectRaw, renderedTwins) {
   return { text: parts.join(""), inverse: result.inverse, status: "written", line: result.raw };
 }
 function lookupField(fields, key) {
-  if (hasOwnKey3(fields, key)) return { found: true, value: fields[key] };
+  if (hasOwnKey2(fields, key)) return { found: true, value: fields[key] };
   const target = key.toLowerCase();
   for (const [k, v] of Object.entries(fields)) {
     if (k.toLowerCase() === target) return { found: true, value: v };
@@ -5482,29 +4714,6 @@ function taskRefOf(id) {
 }
 function isTaskRow(id) {
   return taskRefOf(id) !== null;
-}
-
-// src/query/filter.ts
-function evaluateFilter(node, scope) {
-  if (node === null || node === void 0) return true;
-  if (typeof node === "string") {
-    if (node.trim().length === 0) return true;
-    return toBool(evaluateSafe(node, scope));
-  }
-  if (Array.isArray(node)) {
-    return node.every((child) => evaluateFilter(child, scope));
-  }
-  if ("and" in node && Array.isArray(node.and)) {
-    return node.and.every((child) => evaluateFilter(child, scope));
-  }
-  if ("or" in node && Array.isArray(node.or)) {
-    if (node.or.length === 0) return true;
-    return node.or.some((child) => evaluateFilter(child, scope));
-  }
-  if ("not" in node) {
-    return !evaluateFilter(node.not, scope);
-  }
-  return true;
 }
 
 // src/bases/resolveRows.ts
@@ -5785,16 +4994,29 @@ function buildRawNotes(app) {
 function listBaseFiles(app) {
   return app.vault.getFiles().filter((f) => f.extension === "base").sort((a, b) => a.path.localeCompare(b.path));
 }
-async function loadBaseDefinition(app, path) {
-  if (!path) return null;
+async function readBaseDefinition(app, path) {
   const file = app.vault.getAbstractFileByPath(path);
-  if (!(file instanceof import_obsidian2.TFile)) return null;
+  if (!(file instanceof import_obsidian2.TFile)) return { error: "the file no longer exists" };
+  let raw;
   try {
-    const raw = await app.vault.read(file);
-    return normalizeBaseDefinition((0, import_obsidian2.parseYaml)(raw));
-  } catch (e) {
-    return null;
+    raw = await app.vault.read(file);
+  } catch (error) {
+    return { error: `it couldn't be read (${error instanceof Error ? error.message : String(error)})` };
   }
+  let parsed;
+  try {
+    parsed = (0, import_obsidian2.parseYaml)(raw);
+  } catch (error) {
+    const detail = (error instanceof Error ? error.message : String(error)).split("\n")[0].trim();
+    return { error: `its YAML is invalid (${detail})` };
+  }
+  if (parsed !== null && parsed !== void 0 && (typeof parsed !== "object" || Array.isArray(parsed))) {
+    return { error: "it isn't a base (expected a YAML mapping)" };
+  }
+  const def = normalizeBaseDefinition(parsed);
+  const filterError = filterNodeError(def.filters);
+  if (filterError !== null) return { error: filterError };
+  return { def };
 }
 function mapWritableKeys(writes, formulas, fm) {
   const out = [];
@@ -6102,7 +5324,7 @@ function enrichNotes(app, plugin, notes) {
   });
 }
 async function resolveViewRows(app, plugin) {
-  var _a, _b;
+  var _a;
   const s = plugin.settings;
   if (!s.isPro) {
     const empty = emptyBaseDefinition();
@@ -6116,7 +5338,22 @@ async function resolveViewRows(app, plugin) {
   }
   if (s.inlineFields || s.rowSource === "tasks") await plugin.bodyIndex.ensure();
   const notes = enrichNotes(app, plugin, plugin.getNotesSnapshot());
-  const def = (_a = await loadBaseDefinition(app, s.activeBasePath)) != null ? _a : emptyBaseDefinition();
+  let def = emptyBaseDefinition();
+  if (s.activeBasePath) {
+    const loaded = await readBaseDefinition(app, s.activeBasePath);
+    if ("error" in loaded) {
+      plugin.noticeBrokenBase(s.activeBasePath, loaded.error);
+      return {
+        rows: [],
+        def,
+        baseLabel: baseLabelOf(s.activeBasePath),
+        filterLabel: null,
+        taskRows: s.rowSource === "tasks",
+        baseError: loaded.error
+      };
+    }
+    def = loaded.def;
+  }
   let extra = null;
   let filterLabel = null;
   if (s.activeFilterId) {
@@ -6138,7 +5375,7 @@ async function resolveViewRows(app, plugin) {
     const error = expressionError(s.flattenExpression);
     if (error !== null) plugin.noticeBrokenExpression("the FLATTEN expression", s.flattenExpression, error);
   }
-  for (const [name, source] of Object.entries((_b = def.formulas) != null ? _b : {})) {
+  for (const [name, source] of Object.entries((_a = def.formulas) != null ? _a : {})) {
     if (typeof source !== "string") continue;
     const error = expressionError(source);
     if (error !== null) plugin.noticeBrokenExpression(`the base "${s.activeBasePath}" formula "${name}"`, source, error, "so it has no value");
@@ -6156,8 +5393,12 @@ async function resolveViewRows(app, plugin) {
     linkTraversal: s.linkTraversal,
     flatten: s.flattenExpression.trim() ? { expression: s.flattenExpression, as: s.flattenAs, keepEmpty: s.flattenKeepEmpty } : null
   });
-  const baseLabel = s.activeBasePath ? s.activeBasePath.split("/").pop().replace(/\.base$/, "") : null;
+  const baseLabel = s.activeBasePath ? baseLabelOf(s.activeBasePath) : null;
   return { rows, def, baseLabel, filterLabel, taskRows: s.rowSource === "tasks" };
+}
+function baseLabelOf(path) {
+  var _a;
+  return ((_a = path.split("/").pop()) != null ? _a : path).replace(/\.base$/, "");
 }
 
 // src/views/modals.ts
@@ -6459,8 +5700,11 @@ function addCommonRowMenuItems(env, menu, row, fields, after, formulas) {
   );
   menu.addItem((i) => i.setTitle("Delete note").setIcon("trash").onClick(() => confirmDeleteNote(env, row, after)));
 }
+function isMouseAnchor(anchor) {
+  return !("nodeType" in anchor);
+}
 function showMenuAtAnchor(menu, anchor) {
-  if (anchor instanceof MouseEvent) {
+  if (isMouseAnchor(anchor)) {
     menu.showAtMouseEvent(anchor);
   } else {
     const r = anchor.getBoundingClientRect();
@@ -6505,7 +5749,8 @@ function applyColorRule(plugin, el, row) {
 }
 function dragTrulyLeft(el, evt) {
   const to = evt.relatedTarget;
-  return !(to instanceof Node) || !el.contains(to);
+  if (!to || !("nodeType" in to)) return true;
+  return !el.contains(to);
 }
 function renderEmptyState(container, opts) {
   var _a;
@@ -6521,11 +5766,880 @@ function renderEmptyState(container, opts) {
   }
 }
 
+// src/query/gantt.ts
+function toDayNumber(value) {
+  if (!value) return null;
+  const iso = String(value).slice(0, 10);
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  let ms;
+  if (m) {
+    const y = Number(m[1]);
+    const mo = Number(m[2]) - 1;
+    const day = Number(m[3]);
+    ms = Date.UTC(y, mo, day);
+    const d = new Date(ms);
+    if (d.getUTCFullYear() !== y || d.getUTCMonth() !== mo || d.getUTCDate() !== day) return null;
+  } else {
+    const d = new Date(String(value));
+    if (Number.isNaN(d.getTime())) return null;
+    ms = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  }
+  return Math.floor(ms / 864e5);
+}
+function dayNumberToIso(day) {
+  const d = new Date(day * 864e5);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${dd}`;
+}
+function shiftIso(value, deltaDays) {
+  const dn = toDayNumber(value);
+  if (dn === null) return value != null ? value : "";
+  return dayNumberToIso(dn + deltaDays);
+}
+function moveBarDates(start, end, deltaDays) {
+  return {
+    start: shiftIso(start, deltaDays),
+    end: end && toDayNumber(end) !== null ? shiftIso(end, deltaDays) : null
+  };
+}
+function resizeBarEnd(start, end, deltaDays) {
+  const startDay = toDayNumber(start);
+  if (startDay === null) return end != null ? end : start;
+  const endDay = toDayNumber(end);
+  const baseDay = endDay === null ? startDay : Math.max(startDay, endDay);
+  const next = Math.max(startDay, baseDay + deltaDays);
+  return dayNumberToIso(next);
+}
+function pxToDays(px, dayWidthPx) {
+  if (!Number.isFinite(dayWidthPx) || dayWidthPx <= 0) return 0;
+  return Math.round(px / dayWidthPx);
+}
+function normalizeProgress(raw) {
+  if (raw === void 0 || raw === null) return null;
+  if (typeof raw === "string" && raw.trim() === "") return null;
+  const n = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : NaN;
+  if (!Number.isFinite(n)) return null;
+  const pct = n > 0 && n <= 1 ? n * 100 : n;
+  return Math.max(0, Math.min(100, pct));
+}
+function buildGantt(input, defaultSpanDays = 1, maxDays = 120, windowOptions = {}) {
+  var _a;
+  const bars = [];
+  let skipped = 0;
+  for (const row of input) {
+    const startDay = toDayNumber(row.start);
+    if (startDay === null) {
+      skipped++;
+      continue;
+    }
+    let endDay = toDayNumber(row.end);
+    const inverted = endDay !== null && endDay < startDay;
+    if (endDay === null || endDay < startDay) endDay = startDay + Math.max(0, defaultSpanDays - 1);
+    bars.push({
+      ...inverted ? { inverted: true } : {},
+      id: row.id,
+      name: row.name,
+      startIndex: 0,
+      span: endDay - startDay + 1,
+      startDate: dayNumberToIso(startDay),
+      endDate: dayNumberToIso(endDay),
+      startDay,
+      endDay
+    });
+  }
+  if (bars.length === 0) return { days: [], bars: [], skipped, offAxis: 0 };
+  let minDay = bars[0].startDay;
+  let maxEnd = bars[0].endDay;
+  for (const b of bars) {
+    if (b.startDay < minDay) minDay = b.startDay;
+    if (b.endDay > maxEnd) maxEnd = b.endDay;
+  }
+  let windowStart = minDay;
+  const anchor = windowOptions.anchorDay;
+  if (maxEnd - minDay + 1 > maxDays && anchor !== null && anchor !== void 0 && Number.isFinite(anchor)) {
+    const wanted = anchor - Math.floor(maxDays / 4);
+    windowStart = Math.max(minDay, Math.min(wanted, maxEnd - maxDays + 1));
+    const windowEnd = windowStart + maxDays - 1;
+    if (!bars.some((b) => b.startDay <= windowEnd && b.endDay >= windowStart)) {
+      let nearest = bars[0];
+      let best = Infinity;
+      for (const b of bars) {
+        const distance = anchor < b.startDay ? b.startDay - anchor : anchor > b.endDay ? anchor - b.endDay : 0;
+        if (distance < best) {
+          best = distance;
+          nearest = b;
+        }
+      }
+      windowStart = Math.max(minDay, Math.min(nearest.startDay - Math.floor(maxDays / 4), maxEnd - maxDays + 1));
+    }
+  }
+  let maxDay = Math.min(maxEnd, windowStart + maxDays - 1);
+  const minDays = Math.min(maxDays, Math.max(0, Math.floor((_a = windowOptions.minDays) != null ? _a : 0)));
+  if (maxDay - windowStart + 1 < minDays) maxDay = windowStart + minDays - 1;
+  const days = [];
+  for (let d = windowStart; d <= maxDay; d++) days.push(dayNumberToIso(d));
+  let offAxis = 0;
+  const finalBars = [];
+  for (const b of bars) {
+    if (b.startDay > maxDay || b.endDay < windowStart) {
+      offAxis++;
+      continue;
+    }
+    const visibleStart = Math.max(b.startDay, windowStart);
+    const clampedSpan = Math.min(b.endDay, maxDay) - visibleStart + 1;
+    finalBars.push({
+      id: b.id,
+      name: b.name,
+      startIndex: visibleStart - windowStart,
+      span: Math.max(1, clampedSpan),
+      startDate: b.startDate,
+      endDate: b.endDate,
+      ...b.inverted ? { inverted: true } : {},
+      ...b.startDay < windowStart ? { clippedStart: true } : {},
+      ...b.endDay > maxDay ? { clippedEnd: true } : {}
+    });
+  }
+  finalBars.sort((a, b) => a.startIndex - b.startIndex || a.name.localeCompare(b.name));
+  return { days, bars: finalBars, skipped, offAxis };
+}
+
+// src/query/ranking.ts
+var RANK_STEP = 1e3;
+var MIN_GAP = 1e-6;
+function parseRank(value) {
+  if (value === void 0 || value === null || value === "") return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  const n = toNumber(value);
+  return Number.isFinite(n) ? n : null;
+}
+function rankBetween(before, after) {
+  if (before === null && after === null) return 0;
+  if (before === null) return after - RANK_STEP;
+  if (after === null) return before + RANK_STEP;
+  if (after - before < MIN_GAP) return null;
+  return before + (after - before) / 2;
+}
+function renormalizedRanks(count2, step = RANK_STEP) {
+  const out = [];
+  for (let i = 0; i < count2; i++) out.push(i * step);
+  return out;
+}
+function planReorder(ordered, movedId, targetIndex) {
+  var _a;
+  const moved = (_a = ordered.find((i) => i.id === movedId)) != null ? _a : { id: movedId, rank: null };
+  const rest = ordered.filter((i) => i.id !== movedId);
+  const index = Math.max(0, Math.min(targetIndex, rest.length));
+  const newOrder = [...rest.slice(0, index), moved, ...rest.slice(index)];
+  if (newOrder.length === ordered.length && newOrder.every((it, i) => it.id === ordered[i].id)) return [];
+  const before = index > 0 ? newOrder[index - 1] : null;
+  const after = index < newOrder.length - 1 ? newOrder[index + 1] : null;
+  const beforeOk = before === null || before.rank !== null;
+  const afterOk = after === null || after.rank !== null;
+  if (beforeOk && afterOk) {
+    const candidate = rankBetween(before ? before.rank : null, after ? after.rank : null);
+    if (candidate !== null && (before === null || before.rank < candidate) && (after === null || candidate < after.rank)) {
+      if (moved.rank === candidate) return [];
+      return [{ id: movedId, rank: candidate }];
+    }
+  }
+  return rankWritesFor(newOrder, index);
+}
+function rankWritesFor(newOrder, index) {
+  let lastRanked = -1;
+  let highest = -Infinity;
+  newOrder.forEach((item, i) => {
+    if (i === index || item.rank === null) return;
+    lastRanked = i;
+    highest = Math.max(highest, item.rank);
+  });
+  const prefixRanked = newOrder.slice(0, Math.max(0, lastRanked + 1)).every((it, i) => i === index || it.rank !== null);
+  const writes = [];
+  if (index > lastRanked && prefixRanked) {
+    const base = lastRanked >= 0 ? highest : -RANK_STEP;
+    for (let i = lastRanked + 1; i <= index; i++) {
+      const rank = base + (i - lastRanked) * RANK_STEP;
+      if (newOrder[i].rank !== rank) writes.push({ id: newOrder[i].id, rank });
+    }
+    return writes;
+  }
+  const end = Math.max(index, lastRanked);
+  const ranks = renormalizedRanks(end + 1);
+  for (let i = 0; i <= end; i++) {
+    if (newOrder[i].rank !== ranks[i]) writes.push({ id: newOrder[i].id, rank: ranks[i] });
+  }
+  return writes;
+}
+
+// src/query/kanban.ts
+function isRowDone(row, statusProp, doneValue) {
+  const dv = (doneValue || "").trim().toLowerCase();
+  if (dv && toStr(row.scope.get(statusProp)).trim().toLowerCase() === dv) return true;
+  return toBool(row.scope.get("done"));
+}
+var KANBAN_SORTS = ["manual", "rank", "name-asc", "name-desc", "due-asc", "priority-desc", "mtime-desc"];
+var WORKFLOW_STAGES = [
+  ["inbox", "idea", "ideas", "someday", "icebox", "new", "backlog"],
+  ["todo", "to do", "to-do", "open", "planned", "next", "ready", "not started", "up next"],
+  ["in progress", "in-progress", "doing", "active", "wip", "started", "ongoing", "working"],
+  ["blocked", "waiting", "on hold", "on-hold", "paused"],
+  ["review", "in review", "reviewing", "qa", "testing", "verify"],
+  [],
+  ["done", "complete", "completed", "shipped", "closed", "finished", "resolved"],
+  ["cancelled", "canceled", "archived", "won't do", "wontfix", "dropped"]
+];
+var UNKNOWN_STAGE = 5;
+var STAGE_OF = new Map(WORKFLOW_STAGES.flatMap((names, stage) => names.map((n) => [n, stage])));
+function workflowStage(name) {
+  var _a;
+  return (_a = STAGE_OF.get(name.trim().toLowerCase())) != null ? _a : UNKNOWN_STAGE;
+}
+function buildKanbanColumns(rows, options) {
+  var _a, _b, _c, _d;
+  const groupBy = options.groupBy || "status";
+  const search = toStr((_a = options.search) != null ? _a : "").trim();
+  const hidden = normalize2(options.hideColumn);
+  const columns = /* @__PURE__ */ new Map();
+  for (const row of rows) {
+    const columnName = toStr(row.scope.get(groupBy));
+    if (!columnName) continue;
+    if (hidden && normalize2(columnName) === hidden) continue;
+    if (search && !matchesSearch(row, search, columnName)) continue;
+    if (!columns.has(columnName)) columns.set(columnName, []);
+    (_b = columns.get(columnName)) == null ? void 0 : _b.push(row);
+  }
+  if (!search) {
+    for (const name of (_c = options.extraColumns) != null ? _c : []) {
+      const clean = name.trim();
+      if (!clean || columns.has(clean)) continue;
+      if (hidden && normalize2(clean) === hidden) continue;
+      columns.set(clean, []);
+    }
+  }
+  const entries = Array.from(columns.entries());
+  const order = (_d = options.columnOrder) != null ? _d : [];
+  const rank = new Map(order.map((name, index) => [name, index]));
+  entries.sort((a, b) => {
+    const ra = rank.get(a[0]);
+    const rb = rank.get(b[0]);
+    if (ra !== void 0 || rb !== void 0) return (ra != null ? ra : Infinity) - (rb != null ? rb : Infinity);
+    return workflowStage(a[0]) - workflowStage(b[0]);
+  });
+  return entries.map(([name, items]) => {
+    var _a2;
+    return {
+      name,
+      rows: sortRows(items, (_a2 = options.sortBy) != null ? _a2 : "manual", options.rankProp || "rank")
+    };
+  });
+}
+function buildBoardModel(rows, options) {
+  const columns = buildKanbanColumns(rows, options);
+  const groupBy = options.groupBy || "status";
+  const trueMembership = /* @__PURE__ */ new Map();
+  for (const row of rows) {
+    const name = toStr(row.scope.get(groupBy));
+    if (!name) continue;
+    if (!trueMembership.has(name)) trueMembership.set(name, []);
+    trueMembership.get(name).push(row);
+  }
+  return {
+    columns,
+    visibleRows: columns.flatMap((column) => column.rows),
+    displayColumns: new Map(columns.map((column) => [column.name, column.rows])),
+    trueMembership,
+    orderedNames: columns.map((column) => column.name)
+  };
+}
+function reorderColumns(order, moved, target) {
+  if (moved === target) return [...order];
+  const without = order.filter((name) => name !== moved);
+  const targetIndex = without.indexOf(target);
+  if (targetIndex === -1) return [...order];
+  without.splice(targetIndex, 0, moved);
+  return without;
+}
+var STAGE_HUES = [215, 200, 35, 0, 270, -1, 140, 330];
+function columnHue(name) {
+  const stageHue = STAGE_HUES[workflowStage(name)];
+  if (stageHue !== void 0 && stageHue >= 0) return stageHue;
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) {
+    hash = hash * 31 + name.charCodeAt(i) >>> 0;
+  }
+  return hash % 360;
+}
+function matchesSearch(row, search, columnName) {
+  return rowMatchesText(row, search, [columnName]);
+}
+function sortKanbanColumn(rows, sortBy, rankProp) {
+  return sortRows(rows, sortBy, rankProp);
+}
+function rowMatchesKanbanSearch(row, search, columnName) {
+  return matchesSearch(row, search, columnName);
+}
+function sortRows(rows, sortBy, rankProp) {
+  const copy = [...rows];
+  if (sortBy === "manual" || sortBy === "rank") {
+    copy.sort((a, b) => compareRankValue(a.scope.get(rankProp), b.scope.get(rankProp)));
+    return copy;
+  }
+  copy.sort((a, b) => compareRows(a, b, sortBy, rankProp));
+  return copy;
+}
+function compareRows(a, b, sortBy, rankProp) {
+  switch (sortBy) {
+    case "rank":
+      return compareRankValue(a.scope.get(rankProp), b.scope.get(rankProp)) || compareText(a.name, b.name);
+    case "name-asc":
+      return compareText(a.name, b.name);
+    case "name-desc":
+      return compareText(b.name, a.name);
+    case "due-asc":
+      return compareDateValue(a.scope.get("due"), b.scope.get("due")) || compareText(a.name, b.name);
+    case "priority-desc":
+      return comparePriorityValue(a.scope.get("priority"), b.scope.get("priority")) || compareText(a.name, b.name);
+    case "mtime-desc":
+      return compareNumberValue(b.scope.get("file.mtime"), a.scope.get("file.mtime")) || compareText(a.name, b.name);
+    default:
+      return 0;
+  }
+}
+function compareText(a, b) {
+  return a.localeCompare(b, void 0, { sensitivity: "base" });
+}
+function compareRankValue(a, b) {
+  const av = parseRank(a);
+  const bv = parseRank(b);
+  if (av === null && bv === null) return 0;
+  if (av === null) return 1;
+  if (bv === null) return -1;
+  return av - bv;
+}
+function compareRowsByRank(a, b, rankProp) {
+  return compareRankValue(a.scope.get(rankProp), b.scope.get(rankProp));
+}
+function compareNumberValue(a, b) {
+  const av = numberOrNull(a);
+  const bv = numberOrNull(b);
+  if (av === null && bv === null) return 0;
+  if (av === null) return 1;
+  if (bv === null) return -1;
+  return av - bv;
+}
+function compareDateValue(a, b) {
+  const av = timeOrNull(a);
+  const bv = timeOrNull(b);
+  if (av === null && bv === null) return 0;
+  if (av === null) return 1;
+  if (bv === null) return -1;
+  return av - bv;
+}
+function timeOrNull(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? time : null;
+}
+function comparePriorityValue(a, b) {
+  const la = priorityLevel(a);
+  const lb = priorityLevel(b);
+  if (la !== null && lb !== null) return lb - la;
+  if (la !== null) return -1;
+  if (lb !== null) return 1;
+  const na = numberOrNull(a);
+  const nb = numberOrNull(b);
+  if (na === null && nb === null) return 0;
+  if (na === null) return 1;
+  if (nb === null) return -1;
+  return nb - na;
+}
+function priorityLevel(value) {
+  const cls = priorityClass(value);
+  if (cls === "is-p-high") return 3;
+  if (cls === "is-p-med") return 2;
+  if (cls === "is-p-low") return 1;
+  return null;
+}
+function numberOrNull(value) {
+  if (value === void 0 || value === null || value === "") return null;
+  const n = toNumber(value);
+  return Number.isFinite(n) ? n : null;
+}
+function dueStatus(iso, today, soonDays = 2) {
+  if (!iso) return null;
+  const da = toDayNumber(iso);
+  const db = toDayNumber(today);
+  if (da === null || db === null) return null;
+  const diff = da - db;
+  if (diff < 0) return "overdue";
+  if (diff <= soonDays) return "soon";
+  return null;
+}
+var PRIORITY_LEVELS = [
+  { cls: "is-p-high", values: ["high", "highest", "urgent", "critical", "p0", "p1"] },
+  { cls: "is-p-med", values: ["medium", "med", "normal", "p2"] },
+  { cls: "is-p-low", values: ["low", "lowest", "minor", "p3", "p4"] }
+];
+function priorityClass(value) {
+  const v = toStr(value).trim().toLocaleLowerCase();
+  if (!v) return null;
+  for (const level of PRIORITY_LEVELS) {
+    if (level.values.includes(v)) return level.cls;
+  }
+  return null;
+}
+function formatCardField(row, field) {
+  const value = row.scope.get(field);
+  if (value === void 0 || value === null || value === "") return null;
+  if (Array.isArray(value)) {
+    const parts = value.map((item) => toStr(item)).filter(Boolean);
+    return parts.length > 0 ? parts.join(", ") : null;
+  }
+  return toStr(value) || null;
+}
+function normalize2(value) {
+  return toStr(value).trim().toLocaleLowerCase();
+}
+var hasOwnKey3 = (m, k) => Object.prototype.hasOwnProperty.call(m, k);
+function renameColumnSettings(maps, groupBy, from, to) {
+  const move = (m) => {
+    const toPrior = hasOwnKey3(m, to) ? { had: true, value: m[to] } : { had: false };
+    if (!hasOwnKey3(m, from)) return { moved: false, toPrior };
+    m[to] = m[from];
+    delete m[from];
+    return { moved: true, toPrior };
+  };
+  const record = {
+    groupBy,
+    from,
+    to,
+    slots: {
+      colors: move(maps.kanbanColorOverrides),
+      wip: move(maps.kanbanWipLimits),
+      collapsed: move(maps.kanbanCollapsedColumns)
+    },
+    order: { fromIndex: -1, toBefore: false },
+    extra: { fromIndex: -1, toBefore: false }
+  };
+  const order = maps.kanbanColumnOrder[groupBy];
+  if (order) {
+    record.order = { fromIndex: order.indexOf(from), toBefore: order.includes(to) };
+    maps.kanbanColumnOrder[groupBy] = dedupe(order.map((n) => n === from ? to : n));
+  }
+  const extra = maps.kanbanExtraColumns[groupBy];
+  if (extra && extra.includes(from)) {
+    record.extra = { fromIndex: extra.indexOf(from), toBefore: extra.includes(to) };
+    maps.kanbanExtraColumns[groupBy] = dedupe(extra.map((n) => n === from ? to : n));
+  }
+  return record;
+}
+function undoColumnRename(maps, record, outcome) {
+  if (outcome.total > 0 && outcome.restored === 0) return false;
+  const { from, to, groupBy } = record;
+  const back = (m, slot) => {
+    if (!slot.moved) return;
+    if (!hasOwnKey3(m, from) && hasOwnKey3(m, to)) m[from] = m[to];
+    if (slot.toPrior.had) m[to] = slot.toPrior.value;
+    else delete m[to];
+  };
+  back(maps.kanbanColorOverrides, record.slots.colors);
+  back(maps.kanbanWipLimits, record.slots.wip);
+  back(maps.kanbanCollapsedColumns, record.slots.collapsed);
+  const list = (names, info) => {
+    let out = [...names];
+    if (!out.includes(from)) {
+      const at = out.indexOf(to);
+      if (!info.toBefore && at >= 0) out[at] = from;
+      else out.splice(Math.min(info.fromIndex, out.length), 0, from);
+    }
+    if (!info.toBefore) out = out.filter((n) => n !== to);
+    return dedupe(out);
+  };
+  const order = maps.kanbanColumnOrder[groupBy];
+  if (order && record.order.fromIndex >= 0) maps.kanbanColumnOrder[groupBy] = list(order, record.order);
+  const extra = maps.kanbanExtraColumns[groupBy];
+  if (extra && record.extra.fromIndex >= 0) maps.kanbanExtraColumns[groupBy] = list(extra, record.extra);
+  return true;
+}
+function dedupe(names) {
+  return [...new Set(names)];
+}
+
+// src/query/dates.ts
+function toIsoDateKey(value) {
+  if (value === void 0 || value === null || value === "") return null;
+  const raw = toStr(value);
+  const head = raw.slice(0, 10);
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(head);
+  if (m) {
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const day = Number(m[3]);
+    const dt = new Date(y, mo - 1, day);
+    return dt.getFullYear() === y && dt.getMonth() === mo - 1 && dt.getDate() === day ? head : null;
+  }
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return null;
+  const yy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yy}-${mm}-${dd}`;
+}
+function rescheduleDateValue(original, newIso) {
+  if (original instanceof Date) return newIso;
+  const raw = original === void 0 || original === null ? "" : toStr(original);
+  const m = raw.match(/^\d{4}-\d{2}-\d{2}(.*)$/);
+  const suffix = m ? m[1] : "";
+  if (/^T00:00(:00)?(\.0+)?Z$/.test(suffix)) return newIso;
+  return newIso + suffix;
+}
+function weekdayOf(dayNumber) {
+  return (dayNumber % 7 + 7 + 4) % 7;
+}
+function startOfWeekIso(iso, weekStartsOn = 0) {
+  const dn = toDayNumber(iso);
+  if (dn === null) return iso;
+  const offset = (weekdayOf(dn) - weekStartsOn + 7) % 7;
+  return dayNumberToIso(dn - offset);
+}
+function weekKeys(iso, weekStartsOn = 0) {
+  const start = startOfWeekIso(iso, weekStartsOn);
+  const keys = [];
+  for (let i = 0; i < 7; i++) keys.push(shiftIso(start, i));
+  return keys;
+}
+function todayIso(now = /* @__PURE__ */ new Date()) {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+function dayLabel(iso) {
+  const dn = toDayNumber(iso);
+  if (dn === null) return iso;
+  const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const day = Number(iso.slice(8, 10));
+  return `${names[weekdayOf(dn)]} ${day}`;
+}
+
+// src/query/feed.ts
+var EPOCH_MS_FLOOR = 1e11;
+var FEED_GRANULARITIES = ["day", "week", "month"];
+var MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December"
+];
+var WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+function feedDateOf(row, dateProp) {
+  const value = row.scope.get(dateProp);
+  if (typeof value === "number" && Number.isFinite(value) && Math.abs(value) >= EPOCH_MS_FLOOR) {
+    return epochToIso(value);
+  }
+  return toIsoDateKey(value);
+}
+function feedTimeOf(row, dateProp) {
+  const value = row.scope.get(dateProp);
+  if (typeof value === "number" && Number.isFinite(value) && Math.abs(value) >= EPOCH_MS_FLOOR) return value;
+  const t = Date.parse(toStr(value));
+  return Number.isFinite(t) ? t : 0;
+}
+function epochToIso(ms) {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+function sectionKeyFor(iso, granularity) {
+  var _a;
+  if (granularity === "month") {
+    const key = iso.slice(0, 7);
+    const [y, m] = key.split("-");
+    const monthName = (_a = MONTHS[Number(m) - 1]) != null ? _a : m;
+    return { key, label: `${monthName} ${y}` };
+  }
+  if (granularity === "week") {
+    const key = startOfWeekIso(iso);
+    return { key, label: `Week of ${shortDate(key)}` };
+  }
+  return { key: iso, label: longDate(iso) };
+}
+function shortDate(iso) {
+  var _a, _b;
+  const m = Number(iso.slice(5, 7));
+  const day = Number(iso.slice(8, 10));
+  const monthName = (_b = (_a = MONTHS[m - 1]) == null ? void 0 : _a.slice(0, 3)) != null ? _b : String(m);
+  return `${monthName} ${day}`;
+}
+function longDate(iso) {
+  const dn = toDayNumber(iso);
+  const wd = dn === null ? "" : `${WEEKDAYS[weekdayOf(dn)]}, `;
+  return `${wd}${shortDate(iso)} ${iso.slice(0, 4)}`;
+}
+function buildFeed(rows, opts) {
+  var _a;
+  const order = (_a = opts.order) != null ? _a : "desc";
+  const undated = [];
+  const buckets = /* @__PURE__ */ new Map();
+  for (const row of rows) {
+    const iso = feedDateOf(row, opts.dateProp);
+    if (iso === null) {
+      undated.push(row);
+      continue;
+    }
+    const { key, label } = sectionKeyFor(iso, opts.granularity);
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = { label, entries: [] };
+      buckets.set(key, bucket);
+    }
+    bucket.entries.push({ row, t: feedTimeOf(row, opts.dateProp) });
+  }
+  const dir = order === "asc" ? 1 : -1;
+  const sections = Array.from(buckets.entries()).sort((a, b) => dir * a[0].localeCompare(b[0])).map(([key, bucket]) => ({
+    key,
+    label: bucket.label,
+    // Within a bucket, order by exact time (newest first by default) so an
+    // activity feed reads chronologically, not alphabetically; ties by name.
+    rows: bucket.entries.sort((a, b) => dir * (a.t - b.t) || a.row.name.localeCompare(b.row.name)).map((e) => e.row)
+  }));
+  undated.sort((a, b) => a.name.localeCompare(b.name));
+  return { sections, undated };
+}
+
+// src/query/export.ts
+function exportCell(row, field) {
+  if (field === "name" || field === "file.name") return row.name;
+  if (field === "path" || field === "file.path") return row.id;
+  const value = row.scope.get(field);
+  if (value === void 0 || value === null) return "";
+  if ((field === "file.mtime" || field === "file.ctime") && typeof value === "number" && Number.isFinite(value)) {
+    return epochToIso(value);
+  }
+  if (Array.isArray(value)) return value.map((v) => toStr(v)).filter(Boolean).join("; ");
+  return toStr(value);
+}
+function mdCell(value) {
+  return value.replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+}
+function csvCell(value) {
+  const guarded = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return `"${guarded.replace(/"/g, '""')}"`;
+}
+function buildMarkdownTable(rows, fields) {
+  const cols = fields.length > 0 ? fields : ["name"];
+  const header = `| ${cols.map(mdCell).join(" | ")} |`;
+  const divider = `| ${cols.map(() => "---").join(" | ")} |`;
+  const body = rows.map((row) => `| ${cols.map((f) => mdCell(exportCell(row, f))).join(" | ")} |`);
+  return [header, divider, ...body].join("\n");
+}
+function buildCsv(rows, fields) {
+  const cols = fields.length > 0 ? fields : ["name"];
+  const header = cols.map(csvCell).join(",");
+  const body = rows.map((row) => cols.map((f) => csvCell(exportCell(row, f))).join(","));
+  return [header, ...body].join("\r\n");
+}
+function buildMarkdownBoard(columns, fields) {
+  const blocks = [];
+  for (const column of columns) {
+    const lines = [`## ${column.name}`, ""];
+    if (column.rows.length === 0) {
+      lines.push("_(empty)_");
+    } else {
+      for (const row of column.rows) {
+        const details = fields.map((f) => ({ f, v: exportCell(row, f) })).filter((d) => d.v !== "").map((d) => `${d.f}: ${mdCell(d.v)}`);
+        const suffix = details.length > 0 ? ` \u2014 ${details.join(", ")}` : "";
+        lines.push(`- [ ] ${mdCell(row.name)}${suffix}`);
+      }
+    }
+    blocks.push(lines.join("\n"));
+  }
+  return blocks.join("\n\n");
+}
+function pivotHeader(model, rowProp, colProp) {
+  return [`${rowProp} \\ ${colProp}`, ...model.colKeys, "Total"];
+}
+function pivotRows(model) {
+  const body = model.rowKeys.map((rowKey, ri) => [rowKey, ...model.cells[ri], model.rowTotals[ri]]);
+  const totals = ["Total", ...model.colTotals, model.grandTotal];
+  return [...body, totals];
+}
+function pivotToCsv(model, rowProp, colProp) {
+  const header = pivotHeader(model, rowProp, colProp).map(csvCell).join(",");
+  const rows = pivotRows(model).map((r) => r.map(csvCell).join(","));
+  return [header, ...rows].join("\r\n");
+}
+function pivotToMarkdownTable(model, rowProp, colProp) {
+  const header = pivotHeader(model, rowProp, colProp);
+  const headerLine = `| ${header.map(mdCell).join(" | ")} |`;
+  const divider = `| ${header.map(() => "---").join(" | ")} |`;
+  const body = pivotRows(model).map((r) => `| ${r.map((c) => mdCell(c)).join(" | ")} |`);
+  return [headerLine, divider, ...body].join("\n");
+}
+
+// src/query/rollup.ts
+var AGGREGATIONS = [
+  "count",
+  "sum",
+  "avg",
+  "min",
+  "max",
+  "unique",
+  "filled",
+  "empty",
+  "range"
+];
+function isEmpty2(v) {
+  if (v === null || v === void 0) return true;
+  if (typeof v === "string") return v.trim().length === 0;
+  if (Array.isArray(v)) return v.length === 0;
+  return false;
+}
+function computeRollup(rollup, rows) {
+  const values = rows.map((r) => evaluateSafe(rollup.expression, r.scope));
+  if (rollup.aggregation === "range") {
+    const nums = numeric2(values);
+    return nums.length ? `${formatNumber(arrMin(nums))}\u2013${formatNumber(arrMax(nums))}` : "\u2014";
+  }
+  const n = aggregateNumber(rollup.aggregation, values);
+  return n === null ? "\u2014" : formatNumber(n);
+}
+function aggregateNumber(aggregation, values) {
+  switch (aggregation) {
+    case "count":
+      return values.length;
+    case "filled":
+      return values.filter((v) => !isEmpty2(v)).length;
+    case "empty":
+      return values.filter(isEmpty2).length;
+    case "unique":
+      return new Set(values.filter((v) => !isEmpty2(v)).map(toStr)).size;
+    case "sum":
+      return numeric2(values).reduce((s, n) => s + n, 0);
+    case "avg": {
+      const nums = numeric2(values);
+      return nums.length ? nums.reduce((s, n) => s + n, 0) / nums.length : null;
+    }
+    case "min": {
+      const nums = numeric2(values);
+      return nums.length ? arrMin(nums) : null;
+    }
+    case "max": {
+      const nums = numeric2(values);
+      return nums.length ? arrMax(nums) : null;
+    }
+    case "range": {
+      const nums = numeric2(values);
+      return nums.length ? arrMax(nums) - arrMin(nums) : null;
+    }
+  }
+}
+function aggregateRows(aggregation, rows, expression) {
+  return aggregateNumber(aggregation, rows.map((r) => evaluateSafe(expression, r.scope)));
+}
+function numeric2(values) {
+  return values.map(arithNumber).filter((n) => !Number.isNaN(n));
+}
+function arrMin(nums) {
+  return nums.reduce((m, n) => n < m ? n : m);
+}
+function arrMax(nums) {
+  return nums.reduce((m, n) => n > m ? n : m);
+}
+function formatNumber(n) {
+  if (!Number.isFinite(n)) return "\u2014";
+  return String(Math.round(n * 100) / 100);
+}
+
+// src/views/viewChrome.ts
+function renderSearchControl(container, current, onInput) {
+  const wrap = container.createDiv({ cls: "bpp-lite-control" });
+  const input = wrap.createEl("input", {
+    type: "search",
+    cls: "bpp-lite-input",
+    placeholder: "Filter notes\u2026",
+    attr: { "aria-label": "Search" }
+  });
+  input.value = current;
+  input.addEventListener("input", () => onInput(input.value));
+  return input;
+}
+function renderSelect(container, label, options, current, onChange) {
+  const wrap = container.createDiv({ cls: "bpp-lite-control" });
+  wrap.createSpan({ cls: "bpp-muted", text: label });
+  const select = wrap.createEl("select", { cls: "bpp-lite-select dropdown" });
+  for (const opt of options) {
+    const optionEl = select.createEl("option", { text: opt.label, value: opt.value });
+    if (opt.value === current) optionEl.selected = true;
+  }
+  select.addEventListener("change", () => onChange(select.value));
+  return select;
+}
+function renderPropertySelect(container, label, keys, current, onChange) {
+  const values = keys.includes(current) ? keys : [current, ...keys];
+  return renderSelect(
+    container,
+    label,
+    values.map((k) => ({ value: k, label: k })),
+    current,
+    onChange
+  );
+}
+function renderContextControls(container, plugin, resolved, onChange) {
+  const bar = container.createDiv({ cls: "bpp-context" });
+  bar.createSpan({
+    cls: "bpp-muted",
+    text: resolved.baseLabel ? `Base: ${resolved.baseLabel}` : "Base: all notes"
+  });
+  if (resolved.baseError) {
+    bar.createSpan({
+      cls: "bpp-context-error",
+      text: `can't be used: ${resolved.baseError}. Fix the file or choose another base in settings.`
+    });
+  }
+  if (!plugin.settings.isPro) return;
+  const filters = plugin.settings.savedFilters;
+  if (filters.length === 0) return;
+  bar.createSpan({ cls: "bpp-muted bpp-context-filter-label", text: "Filter:" });
+  const select = bar.createEl("select", { cls: "bpp-filter-select dropdown" });
+  select.createEl("option", { text: "None", value: "" });
+  for (const f of filters) {
+    const opt = select.createEl("option", { text: f.name, value: f.id });
+    if (f.id === plugin.settings.activeFilterId) opt.selected = true;
+  }
+  select.addEventListener("change", () => {
+    plugin.settings.activeFilterId = select.value;
+    void plugin.saveSettings().then(onChange);
+  });
+}
+function renderRollupBar(container, plugin, rows) {
+  if (!plugin.settings.isPro || plugin.settings.rollups.length === 0) return;
+  const bar = container.createDiv({ cls: "bpp-rollup-bar" });
+  for (const rollup of plugin.settings.rollups) {
+    const chip = bar.createDiv({ cls: "bpp-rollup" });
+    chip.createSpan({ cls: "bpp-rollup-label", text: rollup.label || rollup.aggregation });
+    chip.createSpan({ cls: "bpp-rollup-value", text: computeRollup(rollup, rows) });
+  }
+}
+
 // src/views/abstractView.ts
 var PowerPackView = class extends import_obsidian5.ItemView {
   constructor(leaf, plugin) {
     super(leaf);
     this.renderToken = 0;
+    /** Set by onClose: a render still awaiting its resolve must not paint a closed view. */
+    this.closed = false;
     /** The live quick-search query, managed by renderManagedSearch(). */
     this.searchQuery = "";
     this.searchInputEl = null;
@@ -6556,6 +6670,7 @@ var PowerPackView = class extends import_obsidian5.ItemView {
     this.searchDebounce = (0, import_obsidian5.debounce)(() => void this.render(), 130, false);
   }
   async onOpen() {
+    this.closed = false;
     this.renderLoadingSkeleton(this.contentEl);
     try {
       await this.render();
@@ -6564,11 +6679,14 @@ var PowerPackView = class extends import_obsidian5.ItemView {
       this.contentEl.addClass("bpp-view");
       this.renderErrorState(this.contentEl, String(error));
     }
+    if (this.closed) return;
     this.registerEvent(this.app.metadataCache.on("changed", () => this.scheduleRender()));
     this.registerEvent(this.app.vault.on("delete", () => this.scheduleRender()));
     this.registerEvent(this.app.vault.on("rename", () => this.scheduleRender()));
   }
   async onClose() {
+    this.closed = true;
+    this.renderToken++;
     this.scheduleRender.cancel();
     this.searchDebounce.cancel();
     this.searchInputEl = null;
@@ -6625,7 +6743,7 @@ var PowerPackView = class extends import_obsidian5.ItemView {
   }
   /** True when a newer render has started since `token` was taken. */
   isStale(token) {
-    return token !== this.renderToken;
+    return this.closed || token !== this.renderToken;
   }
   /** Resolve this view's rows, remembering their formulas for its edit paths. */
   async resolveView() {
@@ -6834,6 +6952,19 @@ var PowerPackView = class extends import_obsidian5.ItemView {
     renderEmptyState(container, opts);
   }
   /**
+   * The empty state for "the view has no rows at all", which is never a property
+   * problem: the active base can't be read, the base / saved filter matches nothing,
+   * or there are no notes. Views whose model can be empty for a property reason
+   * (no dates, no values) check that separately with their own copy.
+   */
+  renderNoRowsState(container, resolved) {
+    const message = noRowsMessage(resolved);
+    this.renderEmptyState(container, {
+      ...message,
+      actions: message.fixInSettings ? [{ label: "Open settings", onClick: () => this.openSettings() }] : []
+    });
+  }
+  /**
    * Open a drill-down panel listing the notes behind a clicked mark (a pivot cell,
    * a dashboard bar, a KPI card…). Pass a *resolver* — a function that returns the
    * current rows for the thing that was clicked — rather than a fixed list, so the
@@ -6936,7 +7067,7 @@ var PowerPackView = class extends import_obsidian5.ItemView {
       }
     }
     const openMenu = (anchor) => {
-      if (anchor instanceof MouseEvent) anchor.preventDefault();
+      if (isMouseAnchor(anchor)) anchor.preventDefault();
       const menu = new import_obsidian5.Menu();
       this.addCommonRowMenuItems(menu, row, this.plugin.settings.kanbanCardFields, () => void this.render());
       this.showMenuAtAnchor(menu, anchor);
@@ -6990,6 +7121,32 @@ var PowerPackView = class extends import_obsidian5.ItemView {
     enter.addEventListener("click", () => this.openSettings());
   }
 };
+function noRowsMessage(resolved) {
+  var _a;
+  if (resolved.baseError) {
+    return {
+      title: "This base can't be used",
+      body: `The base "${(_a = resolved.baseLabel) != null ? _a : ""}" can't be used because ${resolved.baseError}. Fix the file, or choose another base in settings.`,
+      fixInSettings: true
+    };
+  }
+  const scope = [
+    resolved.baseLabel ? `the base "${resolved.baseLabel}"` : "",
+    resolved.filterLabel ? `the saved filter "${resolved.filterLabel}"` : ""
+  ].filter(Boolean);
+  if (scope.length > 0) {
+    return {
+      title: "No matching notes",
+      body: `No notes pass ${scope.join(" and ")}. Loosen the filter, or choose another one.`,
+      fixInSettings: true
+    };
+  }
+  return {
+    title: "No notes yet",
+    body: resolved.taskRows ? 'No notes have checkbox tasks yet. Add a "- [ ] task" line to a note and it appears here.' : "Create a note and it appears here.",
+    fixInSettings: false
+  };
+}
 
 // src/query/analytics.ts
 var DAY_MS = 864e5;
@@ -7485,7 +7642,7 @@ var TouchDragController = class {
       if (before) beforeRowId = card.getAttribute("data-bpp-row");
       else {
         const next = card.nextElementSibling;
-        beforeRowId = next instanceof HTMLElement ? next.getAttribute("data-bpp-row") : null;
+        beforeRowId = (next == null ? void 0 : next.instanceOf(HTMLElement)) ? next.getAttribute("data-bpp-row") : null;
       }
     }
     return { columnName, laneKey, beforeRowId };
@@ -7496,7 +7653,7 @@ var TouchDragController = class {
     var _a;
     const doc = (_a = this.activeCard) == null ? void 0 : _a.ownerDocument;
     const el = doc == null ? void 0 : doc.elementFromPoint(x, y);
-    if (!(el instanceof HTMLElement)) return { cell: null, card: null, onSelf: false };
+    if (!(el == null ? void 0 : el.instanceOf(HTMLElement))) return { cell: null, card: null, onSelf: false };
     const cell = el.closest("[data-bpp-col]");
     let card = el.closest("[data-bpp-row]");
     const onSelf = card !== null && card.getAttribute("data-bpp-row") === this.activeRowId;
@@ -7701,7 +7858,7 @@ var KanbanBoard = class {
    * (and, when cards are selected, the selection bar) after it.
    */
   render(input) {
-    var _a, _b, _c, _d, _e;
+    var _a, _b, _c, _d, _e, _f, _g, _h, _i;
     this.input = input;
     if (this.selected.size > 0) {
       const live = new Set(input.rows.map((r) => r.id));
@@ -7738,6 +7895,11 @@ var KanbanBoard = class {
     (_c = this.touch) == null ? void 0 : _c.destroy();
     this.touch = this.makeTouchController(board, groupBy, swimProp);
     const rowById = new Map(input.rows.map((row) => [row.id, row]));
+    const noRows = input.rows.length === 0 ? (_e = (_d = this.host).emptyBoardMessage) == null ? void 0 : _e.call(_d) : null;
+    if (noRows) {
+      renderEmptyState(board, noRows);
+      return;
+    }
     if (columns.length === 0) {
       if (input.searchQuery || this.hideDoneColumn) {
         const actions = [];
@@ -7753,6 +7915,9 @@ var KanbanBoard = class {
           actions
         });
         if (!input.searchQuery) this.renderAddColumnTile(board, groupBy);
+      } else if ((_g = (_f = this.host).emptyBoardMessage) == null ? void 0 : _g.call(_f)) {
+        renderEmptyState(board, this.host.emptyBoardMessage());
+        this.renderAddColumnTile(board, groupBy);
       } else {
         renderEmptyState(board, {
           title: "Start here",
@@ -7791,7 +7956,7 @@ var KanbanBoard = class {
     for (const column of columns) {
       const col = board.createDiv({ cls: "bpp-kanban-column" });
       col.setAttr("data-bpp-col", column.name);
-      const trueCount = ((_d = columnRows.get(column.name)) != null ? _d : []).length;
+      const trueCount = ((_h = columnRows.get(column.name)) != null ? _h : []).length;
       const wipLimit = limitFor(this.plugin.settings.kanbanWipLimits, column.name);
       const overWip = isOverWip(trueCount, wipLimit);
       col.setAttr("role", "group");
@@ -7825,7 +7990,7 @@ var KanbanBoard = class {
         void this.toggleColumnCollapse(column.name);
       });
       const colLabel = colHead.createDiv({ cls: "bpp-kanban-column-label" });
-      const nameSpan = colLabel.createSpan({ cls: "bpp-kanban-column-name", text: column.name });
+      const nameSpan = colLabel.createSpan({ cls: "bpp-kanban-column-name", text: column.name, attr: { title: column.name } });
       nameSpan.addEventListener("dblclick", (evt) => {
         evt.stopPropagation();
         this.beginColumnRename(nameSpan, column.name, groupBy);
@@ -7871,7 +8036,7 @@ var KanbanBoard = class {
         for (const rollup of this.plugin.settings.rollups) {
           chips.createSpan({
             cls: "bpp-col-rollup",
-            text: `${rollup.label || rollup.aggregation}: ${computeRollup(rollup, (_e = columnRows.get(column.name)) != null ? _e : [])}`
+            text: `${rollup.label || rollup.aggregation}: ${computeRollup(rollup, (_i = columnRows.get(column.name)) != null ? _i : [])}`
           });
         }
       }
@@ -8309,7 +8474,7 @@ var KanbanBoard = class {
     else openRow(this.host.rowEnv, row);
   }
   openCardMenu(anchor, row, groupBy, columns, columnName = "", laneKey = null) {
-    if (anchor instanceof MouseEvent) anchor.preventDefault();
+    if (isMouseAnchor(anchor)) anchor.preventDefault();
     const menu = new import_obsidian6.Menu();
     const after = () => this.host.requestRender();
     menu.addItem(
@@ -8368,7 +8533,7 @@ var KanbanBoard = class {
     await this.applyCardReorder(row.id, columnName, sorted[targetIdx], dir < 0, group, laneProp, laneKey);
   }
   openColumnMenu(anchor, columnName, groupBy, removable, orderedNames) {
-    if (anchor instanceof MouseEvent) anchor.preventDefault();
+    if (isMouseAnchor(anchor)) anchor.preventDefault();
     const menu = new import_obsidian6.Menu();
     if (this.canColumnChrome) {
       menu.addItem((i) => i.setTitle("Add note").setIcon("plus").onClick(() => this.addCardFlow(columnName, groupBy, anchor)));
@@ -8545,6 +8710,8 @@ var KanbanBoard = class {
     const existing = (_a = map[groupBy]) != null ? _a : [];
     if (!existing.some((n) => n.toLocaleLowerCase() === name.toLocaleLowerCase())) {
       map[groupBy] = [...existing, name];
+      const seeded = this.fullColumnOrder(groupBy, [...this.lastDisplayColumns.keys()]);
+      this.plugin.settings.kanbanColumnOrder[groupBy] = [...seeded.filter((n) => n !== name), name];
       await this.plugin.saveSettings({ invalidateResolved: false });
     }
     this.host.requestRender();
@@ -8589,12 +8756,27 @@ var KanbanBoard = class {
     await this.plugin.saveSettings({ invalidateResolved: false });
     this.host.requestRender();
   }
+  /**
+   * Every column in its current left-to-right place: the saved order, then on-screen
+   * columns it doesn't list yet (in display order), then columns hidden by search or
+   * hide-done. Saving only the visible names would erase the hidden ones' positions.
+   */
+  fullColumnOrder(groupBy, onScreen) {
+    var _a;
+    const saved = (_a = this.plugin.settings.kanbanColumnOrder[groupBy]) != null ? _a : [];
+    const rest = [];
+    for (const name of [...onScreen, ...this.lastColumnRows.keys()]) if (!saved.includes(name) && !rest.includes(name)) rest.push(name);
+    rest.sort((x, y) => workflowStage(x) - workflowStage(y));
+    return [...saved, ...rest];
+  }
   async moveColumnBy(groupBy, orderedNames, columnName, delta) {
     const idx = orderedNames.indexOf(columnName);
     const to = idx + delta;
     if (idx === -1 || to < 0 || to >= orderedNames.length) return;
-    const next = [...orderedNames];
-    [next[idx], next[to]] = [next[to], next[idx]];
+    const next = this.fullColumnOrder(groupBy, orderedNames);
+    const a = next.indexOf(columnName);
+    const b = next.indexOf(orderedNames[to]);
+    [next[a], next[b]] = [next[b], next[a]];
     this.plugin.settings.kanbanColumnOrder[groupBy] = next;
     await this.plugin.saveSettings({ invalidateResolved: false });
     this.host.requestRender();
@@ -8625,7 +8807,7 @@ var KanbanBoard = class {
     this.host.requestRender();
   }
   async reorderColumn(groupBy, orderedNames, moved, target) {
-    const next = reorderColumns(orderedNames, moved, target);
+    const next = reorderColumns(this.fullColumnOrder(groupBy, orderedNames), moved, target);
     this.plugin.settings.kanbanColumnOrder[groupBy] = next;
     await this.plugin.saveSettings({ invalidateResolved: false });
     this.host.requestRender();
@@ -9091,7 +9273,7 @@ var KanbanBoard = class {
       const head = colEl.createDiv({ cls: "bpp-kanban-column-head" });
       head.addEventListener("contextmenu", (evt) => this.openColumnMenu(evt, name, groupBy, false, columnNames));
       const label = head.createDiv({ cls: "bpp-kanban-column-label" });
-      const nameSpan = label.createSpan({ cls: "bpp-kanban-column-name", text: name });
+      const nameSpan = label.createSpan({ cls: "bpp-kanban-column-name", text: name, attr: { title: name } });
       if (this.canColumnChrome) {
         nameSpan.addEventListener("dblclick", (evt) => {
           evt.stopPropagation();
@@ -9349,6 +9531,8 @@ var VIEW_TYPE_KANBAN = "bpp-kanban-view";
 var KanbanView = class extends PowerPackView {
   constructor() {
     super(...arguments);
+    /** The last resolve, so the empty board can say WHY it's empty (base error, no match). */
+    this.lastResolved = null;
     /** The shared board renderer. Built lazily so its host closes over a fully-constructed
      * view; owns all board DOM + interaction state. */
     this._board = null;
@@ -9363,6 +9547,19 @@ var KanbanView = class extends PowerPackView {
       groupBy: "status",
       swimlaneProp: "",
       hoverSource: VIEW_TYPE_KANBAN
+    };
+  }
+  /** An empty board over zero rows is a base / filter / no-notes problem, not a
+   * property one; null lets the board show its own "add a status" guidance. */
+  emptyBoardMessage() {
+    const resolved = this.lastResolved;
+    if (!resolved || resolved.rows.length > 0) return null;
+    const message = noRowsMessage(resolved);
+    if (!message.fixInSettings && !resolved.taskRows) return null;
+    return {
+      title: message.title,
+      body: message.body,
+      ...message.fixInSettings ? { actions: [{ label: "Open settings", onClick: () => this.openSettings() }] } : {}
     };
   }
   get board() {
@@ -9443,6 +9640,7 @@ var KanbanView = class extends PowerPackView {
     var _a;
     const token = ++this.renderToken;
     const resolved = await this.resolveView();
+    this.lastResolved = resolved;
     if (this.isStale(token)) return;
     const groupBy = this.plugin.settings.kanbanGroupBy || "status";
     const container = this.contentEl;
@@ -9468,8 +9666,8 @@ var KanbanView = class extends PowerPackView {
     this.renderAnalyticsButton(header, resolved.rows, groupBy);
     renderContextControls(container, this.plugin, resolved, () => void this.render());
     this.renderLiteControls(container);
-    renderRollupBar(container, this.plugin, resolved.rows);
-    this.renderHintBar(container, "kanban", "Drag a card between two others to reorder it \u2022 Drag to another column to change status \u2022 \u22EF for more actions \u2022 Undo reverses the last change");
+    renderRollupBar(container, this.plugin, filterRowsByText(resolved.rows, this.searchQuery));
+    this.renderHintBar(container, "kanban", `Drag a card between two others to reorder it \u2022 Drag to another column to change ${groupBy} \u2022 \u22EF for more actions \u2022 Undo reverses the last change`);
     const input = {
       revision: token,
       rows: resolved.rows,
@@ -10310,7 +10508,7 @@ var CalendarView = class extends PowerPackView {
           "Drag a note to any day to reschedule it",
           "Click a day to create a note already dated",
           "Month, week, and agenda layouts",
-          "Overdue section + colour-by-property"
+          "Overdue section + color-by-property"
         ]
       );
       return;
@@ -10328,8 +10526,8 @@ var CalendarView = class extends PowerPackView {
       "Drag an event to another day to reschedule \u2022 Hover a day and click + to add a note \u2022 \u22EF opens actions"
     );
     renderContextControls(container, this.plugin, resolved, () => void this.render());
-    renderRollupBar(container, this.plugin, resolved.rows);
     const rows = filterRowsByText(resolved.rows, this.searchQuery);
+    renderRollupBar(container, this.plugin, rows);
     this.rows = rows;
     const byDay = this.collectByDay(rows, dateProp);
     if (this.mode === "agenda") this.renderAgenda(container, byDay, dateProp);
@@ -10345,10 +10543,12 @@ var CalendarView = class extends PowerPackView {
             void this.render();
           } }]
         });
+      } else if (resolved.rows.length === 0) {
+        this.renderNoRowsState(container, resolved);
       } else {
         this.renderEmptyState(container, {
           title: "No dated notes yet",
-          body: `Nothing has a "${dateProp}" date. Pick the date property in the toolbar, add "${dateProp}: 2026-01-01" to a note, or hover a day and click + to create one.`,
+          body: `Nothing has a "${dateProp}" date. Pick the date property in the toolbar, add "${dateProp}: ${todayIso()}" to a note, or hover a day and click + to create one.`,
           actions: [{ label: "Open settings", onClick: () => this.openSettings() }]
         });
       }
@@ -10368,9 +10568,11 @@ var CalendarView = class extends PowerPackView {
     addMode("week", "Week");
     addMode("agenda", "Agenda");
     const nav = toolbar.createDiv({ cls: "bpp-cal-nav" });
-    const prev = nav.createEl("button", { cls: "clickable-icon", text: "\u2039", attr: { "aria-label": "Previous" } });
+    const prev = nav.createEl("button", { cls: "clickable-icon bpp-cal-step", attr: { "aria-label": "Previous" } });
+    (0, import_obsidian8.setIcon)(prev, "chevron-left");
     const today = nav.createEl("button", { text: "Today" });
-    const next = nav.createEl("button", { cls: "clickable-icon", text: "\u203A", attr: { "aria-label": "Next" } });
+    const next = nav.createEl("button", { cls: "clickable-icon bpp-cal-step", attr: { "aria-label": "Next" } });
+    (0, import_obsidian8.setIcon)(next, "chevron-right");
     prev.addEventListener("click", () => this.shift(-1));
     next.addEventListener("click", () => this.shift(1));
     today.addEventListener("click", () => {
@@ -10522,7 +10724,7 @@ var CalendarView = class extends PowerPackView {
   /** Action menu for a calendar event — reachable by right-click, the "⋯" button
    * (touch), or the keyboard. Reschedules via a prompt (no drag), plus shared actions. */
   openEventMenu(anchor, row, dateProp) {
-    if (anchor instanceof MouseEvent) anchor.preventDefault();
+    if (isMouseAnchor(anchor)) anchor.preventDefault();
     const after = () => void this.render();
     const menu = new import_obsidian8.Menu();
     menu.addItem(
@@ -10691,11 +10893,7 @@ var GalleryView = class extends PowerPackView {
           ]
         });
       } else {
-        this.renderEmptyState(container, {
-          title: "No notes to show",
-          body: "This view has no notes yet. Add notes (or adjust your active base / saved filter) to populate the gallery. Notes without a cover image get a neat placeholder.",
-          actions: [{ label: "Open settings", onClick: () => this.openSettings() }]
-        });
+        this.renderNoRowsState(container, resolved);
       }
       return;
     }
@@ -10752,7 +10950,7 @@ var GalleryView = class extends PowerPackView {
     this.addOverflowButton(card, row.name, openMenu);
   }
   openCardMenu(anchor, row) {
-    if (anchor instanceof MouseEvent) anchor.preventDefault();
+    if (isMouseAnchor(anchor)) anchor.preventDefault();
     const menu = new import_obsidian9.Menu();
     this.addCommonRowMenuItems(menu, row, this.plugin.settings.kanbanCardFields, () => void this.render());
     this.showMenuAtAnchor(menu, anchor);
@@ -10809,7 +11007,10 @@ var DqlConvertModal = class extends import_obsidian10.Modal {
     new import_obsidian10.Setting(contentEl).addButton(
       (btn) => btn.setButtonText("Copy YAML").onClick(() => {
         if (!this.conversion) return;
-        void navigator.clipboard.writeText(conversionToBaseYaml(this.conversion)).then(() => new import_obsidian10.Notice("Base YAML copied."));
+        void navigator.clipboard.writeText(conversionToBaseYaml(this.conversion)).then(
+          () => new import_obsidian10.Notice("Base YAML copied."),
+          () => new import_obsidian10.Notice("Couldn't copy to the clipboard. Select the YAML below and copy it by hand.")
+        );
       })
     ).addButton((btn) => {
       this.createButton = btn.buttonEl;
@@ -10891,15 +11092,7 @@ function viewTypeFor(view) {
   return VIEW_TYPE_KANBAN;
 }
 
-// src/settings.ts
-var ACTION_LABELS = {
-  set: "Set to value",
-  today: "Set to today",
-  now: "Set to now (with time)",
-  clear: "Clear property",
-  toggle: "Toggle true/false",
-  copy: "Copy from property"
-};
+// src/settingsSchema.ts
 var CALENDAR_VIEW_MODES = ["month", "week", "agenda"];
 var DEFAULT_SETTINGS = {
   licenseKey: "",
@@ -10980,19 +11173,47 @@ function genId(prefix) {
   if (c == null ? void 0 : c.randomUUID) return `${prefix}-${c.randomUUID()}`;
   return `${prefix}-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`;
 }
+
+// src/settings.ts
+var ACTION_LABELS = {
+  set: "Set to value",
+  today: "Set to today",
+  now: "Set to now (with time)",
+  clear: "Clear property",
+  toggle: "Toggle true/false",
+  copy: "Copy from property"
+};
 var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
     this.plugin = plugin;
   }
+  /** Mark an expression field invalid in place (red outline + the parse error as its
+   * tooltip) instead of a Notice: a Notice per keystroke while typing is noise. */
+  markExpression(text, source) {
+    const error = source.trim() ? expressionError(source) : null;
+    text.inputEl.toggleClass("bpp-expr-invalid", error !== null);
+    if (error !== null) text.inputEl.setAttr("title", `Can't read this expression: ${error}`);
+    else text.inputEl.removeAttribute("title");
+    return text;
+  }
+  hide() {
+    super.hide();
+    this.plugin.settingsTabOpen = false;
+    if (this.plugin.takeHeldExpressionNotice()) {
+      this.plugin.invalidateResolved();
+      this.plugin.refreshViews();
+    }
+  }
   display() {
+    this.plugin.settingsTabOpen = this.containerEl.isConnected;
     const { containerEl } = this;
     containerEl.empty();
     const startHere = containerEl.createDiv({ cls: "bpp-start-here" });
     startHere.createDiv({ cls: "bpp-start-here-title", text: "Getting started" });
     const startSteps = startHere.createDiv({ cls: "bpp-start-here-steps" });
     startSteps.createEl("div", {
-      text: "1. Open the Kanban board from the ribbon or the \u201COpen Kanban view (Lite)\u201D command."
+      text: "1. Open the Kanban board from the ribbon or the \u201COpen Kanban view\u201D command."
     });
     startSteps.createEl("div", {
       text: "2. Group cards by a frontmatter property (default: status)."
@@ -11005,11 +11226,13 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
     });
     const startBtn = startHere.createEl("button", { text: "Open Kanban board", cls: "mod-cta" });
     startBtn.addEventListener("click", () => {
+      var _a;
+      (_a = this.app.setting) == null ? void 0 : _a.close();
       void this.plugin.activateView(VIEW_TYPE_KANBAN);
     });
     new import_obsidian11.Setting(containerEl).setName("License").setHeading();
     new import_obsidian11.Setting(containerEl).setName("License key").setDesc("Enter your premium license key. Verified offline \u2014 no account or server required.").addText(
-      (text) => text.setPlaceholder("payload.signature").setValue(this.plugin.settings.licenseKey).onChange((value) => {
+      (text) => text.setPlaceholder("Paste your license key").setValue(this.plugin.settings.licenseKey).onChange((value) => {
         this.plugin.settings.licenseKey = value;
         void this.plugin.refreshLicense(true).then((changed) => {
           if (changed) this.display();
@@ -11042,7 +11265,7 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
       licenseErrorEl.toggleClass("bpp-hidden", !show);
     };
     showLicenseError();
-    new import_obsidian11.Setting(containerEl).setName("Kanban view (Lite)").setHeading();
+    new import_obsidian11.Setting(containerEl).setName("Kanban view").setHeading();
     new import_obsidian11.Setting(containerEl).setName("Group by property").setDesc(
       "Frontmatter property (or, with premium, a formula) used to build kanban columns. The Outline view also reads it to decide which notes count as done."
     ).addText(
@@ -11064,7 +11287,7 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
     ).addText(
       (text) => text.setValue(this.plugin.settings.kanbanCardFields.join(", ")).onChange((value) => {
         this.plugin.settings.kanbanCardFields = value.split(",").map((part) => part.trim()).filter(Boolean);
-        void this.plugin.saveSettings();
+        void this.plugin.saveSettings({ invalidateResolved: false }).then(() => this.plugin.refreshViews());
       })
     );
     new import_obsidian11.Setting(containerEl).setName("Card image property").setDesc(
@@ -11217,7 +11440,7 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
     );
     viewSection(
       "Beyond Bases \u2014 inline fields, tasks, links, FLATTEN",
-      "Reads Dataview-style `key:: value` fields from note bodies, turns `- [ ]` lines into rows, follows wikilinks to another note's properties, and expands list properties into one row per value. Premium.",
+      "Reads Dataview-style \u201Ckey:: value\u201D fields from note bodies, turns \u201C- [ ]\u201D lines into rows, follows wikilinks to another note's properties, and expands list properties into one row per value. Premium.",
       (parent) => {
         parent.createDiv({ cls: "bpp-premium-summary" }).setText(
           "Bases only sees frontmatter and only counts whole files. These four switches are what a Dataview vault needs in order to move across. Reading note bodies costs one pass over the vault, so each is off until you ask for it."
@@ -11225,7 +11448,7 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
         premiumIn(
           parent,
           "Inline fields",
-          "Read `key:: value` written in note BODIES and expose them to every view, filter, and formula exactly like frontmatter. Frontmatter wins when both define the same key.",
+          "Read \u201Ckey:: value\u201D written in note bodies and expose them to every view, filter, and formula exactly like frontmatter. Frontmatter wins when both define the same key.",
           (setting) => {
             setting.addToggle(
               (toggle) => toggle.setValue(this.plugin.settings.inlineFields).onChange((value) => {
@@ -11239,7 +11462,7 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
         premiumIn(
           parent,
           "Row source",
-          "Build rows from whole notes (the Bases model) or from each `- [ ]` checkbox line. Task rows inherit their note's properties, and dragging one writes back to the line itself.",
+          "Build rows from whole notes (the Bases model) or from each \u201C- [ ]\u201D checkbox line. Task rows inherit their note's properties, and dragging one writes back to the line itself.",
           (setting) => {
             setting.addDropdown((dd) => {
               dd.addOption("notes", "Notes");
@@ -11259,7 +11482,7 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
           }
         );
         if (this.plugin.settings.rowSource === "tasks") {
-          premiumIn(parent, "Include completed tasks", "Show `[x]` tasks as rows.", (setting) => {
+          premiumIn(parent, "Include completed tasks", "Show \u201C[x]\u201D tasks as rows.", (setting) => {
             setting.addToggle(
               (toggle) => toggle.setValue(this.plugin.settings.taskIncludeDone).onChange((value) => {
                 this.plugin.settings.taskIncludeDone = value;
@@ -11279,7 +11502,7 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
         premiumIn(
           parent,
           "Link traversal",
-          "Let `project.status` read a property off the note `project` links to, and expose `file.inlinks` / `file.outlinks` / `file.inlinkCount` / `file.outlinkCount`.",
+          "Let \u201Cproject.status\u201D read a property off the note \u201Cproject\u201D links to, and expose \u201Cfile.inlinks\u201D / \u201Cfile.outlinks\u201D / \u201Cfile.inlinkCount\u201D / \u201Cfile.outlinkCount\u201D.",
           (setting) => {
             setting.addToggle(
               (toggle) => toggle.setValue(this.plugin.settings.linkTraversal).onChange((value) => {
@@ -11295,7 +11518,8 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
           "Expand a list property into one row per value, so a note with three assignees becomes three cards. Leave blank to keep one row per note.",
           (setting) => {
             setting.addText(
-              (text) => this.keySuggest(text).setPlaceholder("assignees").setValue(this.plugin.settings.flattenExpression).onChange((value) => {
+              (text) => this.markExpression(this.keySuggest(text), this.plugin.settings.flattenExpression).setPlaceholder("assignees").setValue(this.plugin.settings.flattenExpression).onChange((value) => {
+                this.markExpression(text, value);
                 this.plugin.settings.flattenExpression = value.trim();
                 void this.plugin.saveSettings().then(() => this.plugin.refreshViews());
               })
@@ -11531,7 +11755,8 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
           "Expression aggregated in each cell for non-count aggregations, e.g. hours or done / total. Ignored for count.",
           (setting) => {
             setting.addText(
-              (text) => this.keySuggest(text).setPlaceholder("hours").setValue(this.plugin.settings.pivotValueExpr).onChange((value) => {
+              (text) => this.markExpression(this.keySuggest(text), this.plugin.settings.pivotValueExpr).setPlaceholder("hours").setValue(this.plugin.settings.pivotValueExpr).onChange((value) => {
+                this.markExpression(text, value);
                 this.plugin.settings.pivotValueExpr = value.trim();
                 void this.plugin.saveSettings().then(() => this.plugin.refreshViews());
               })
@@ -11578,7 +11803,8 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
           "Expression aggregated per category for non-count aggregations, e.g. hours. Ignored for count.",
           (setting) => {
             setting.addText(
-              (text) => this.keySuggest(text).setPlaceholder("hours").setValue(this.plugin.settings.dashboardValueExpr).onChange((value) => {
+              (text) => this.markExpression(this.keySuggest(text), this.plugin.settings.dashboardValueExpr).setPlaceholder("hours").setValue(this.plugin.settings.dashboardValueExpr).onChange((value) => {
+                this.markExpression(text, value);
                 this.plugin.settings.dashboardValueExpr = value.trim();
                 void this.plugin.saveSettings().then(() => this.plugin.refreshViews());
               })
@@ -11631,7 +11857,8 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
       'An expression shown under each kanban card, e.g. round(done / total * 100, 0) + "%".',
       (setting) => {
         setting.addText(
-          (text) => text.setPlaceholder('round(done / total * 100, 0) + "%"').setValue(this.plugin.settings.cardFormula).onChange((value) => {
+          (text) => this.markExpression(text, this.plugin.settings.cardFormula).setPlaceholder('round(done / total * 100, 0) + "%"').setValue(this.plugin.settings.cardFormula).onChange((value) => {
+            this.markExpression(text, value);
             this.plugin.settings.cardFormula = value;
             void this.plugin.saveSettings().then(() => this.plugin.refreshViews());
           })
@@ -11857,7 +12084,8 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
         })
       );
       row.addText(
-        (t) => t.setPlaceholder('expression, e.g. priority == "high"').setValue(rule.expression).onChange((v) => {
+        (t) => this.markExpression(t, rule.expression).setPlaceholder('expression, e.g. priority == "high"').setValue(rule.expression).onChange((v) => {
+          this.markExpression(t, v);
           rule.expression = v;
           void this.plugin.saveSettings().then(() => this.plugin.refreshViews());
         })
@@ -11983,7 +12211,7 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
     );
   }
   renderRollups(containerEl) {
-    new import_obsidian11.Setting(containerEl).setName("Roll-ups").setDesc("Aggregate an expression across the rows in each view (shown as a summary bar).").setHeading();
+    new import_obsidian11.Setting(containerEl).setName("Roll-ups").setDesc("Aggregate an expression across the notes shown in the Kanban, Calendar, Gantt and Outline views (a summary bar above each).").setHeading();
     for (const rollup of this.plugin.settings.rollups) {
       const row = new import_obsidian11.Setting(containerEl);
       row.addText(
@@ -11993,7 +12221,8 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
         })
       );
       row.addText(
-        (t) => t.setPlaceholder("expression, e.g. hours").setValue(rollup.expression).onChange((v) => {
+        (t) => this.markExpression(t, rollup.expression).setPlaceholder("expression, e.g. hours").setValue(rollup.expression).onChange((v) => {
+          this.markExpression(t, v);
           rollup.expression = v;
           void this.plugin.saveSettings().then(() => this.plugin.refreshViews());
         })
@@ -12039,7 +12268,8 @@ var BasesPowerPackSettingTab = class extends import_obsidian11.PluginSettingTab 
         })
       );
       row.addText(
-        (t) => t.setPlaceholder('expression, e.g. status != "done"').setValue(filter.expression).onChange((v) => {
+        (t) => this.markExpression(t, filter.expression).setPlaceholder('expression, e.g. status != "done"').setValue(filter.expression).onChange((v) => {
+          this.markExpression(t, v);
           filter.expression = v;
           void this.plugin.saveSettings().then(() => this.plugin.refreshViews());
         })
@@ -12167,6 +12397,21 @@ var KanbanBasesView = class extends import_obsidian12.BasesView {
       canMultiSelect: writable,
       canColumnChrome: writable,
       canSwimlanes: false
+    };
+  }
+  emptyBoardMessage() {
+    if (this.entries().length === 0) {
+      return { title: "No notes", body: "This base's filters match no notes, so there is nothing to put on the board." };
+    }
+    if (!this.groupByPid()) {
+      return {
+        title: "Choose a group-by",
+        body: "Columns come from this view's Group by. Set it to a note property, such as status, in the view's sort and group menu."
+      };
+    }
+    return {
+      title: "No values to group by",
+      body: "None of these notes has a value for this view's Group by property, so there are no columns yet."
     };
   }
   captureInput() {
@@ -12396,6 +12641,13 @@ var GanttView = class extends PowerPackView {
      * metadata render doesn't snap the timeline back to day 0 AND a zoom change keeps the
      * same date centered instead of restoring a now-meaningless pixel offset. */
     this.pendingCenterDay = null;
+    /** Day number of the last rendered axis's first column: the centre day is stored as
+     * an absolute day, so a window that moves between renders doesn't jump the view. */
+    this.lastAxisStartDay = 0;
+    /** The axis padding the last render used (0 when it ran in a hidden tab). */
+    this.lastMinDays = 0;
+    /** Columns on the last rendered axis. */
+    this.lastAxisDays = 0;
     /** A keyboard move/resize is being written; see the bar keydown handler. */
     this.keyMovePending = false;
     /** Bar to re-focus after the next render — set by the keyboard move/resize
@@ -12413,6 +12665,21 @@ var GanttView = class extends PowerPackView {
     this.arrowObserver = null;
     /** Per-view suffix for the SVG marker ids, so two open Gantt leaves can't collide. */
     this.arrowSeq = Math.random().toString(36).slice(2, 8);
+  }
+  /** Days needed to fill the pane at the current zoom (the name column is 160px). */
+  paddedDays() {
+    return Math.ceil(Math.max(0, this.contentEl.clientWidth - 160 - 24) / this.zoomPx);
+  }
+  /** A pane revealed, resized or un-hidden needs a different padding: re-render then,
+   * or a plan rendered in a background tab stays squeezed into a sliver. */
+  onResize() {
+    const padded = this.paddedDays();
+    if (padded === this.lastMinDays) return;
+    if (this.lastAxisDays > Math.max(padded, this.lastMinDays)) {
+      this.lastMinDays = padded;
+      return;
+    }
+    this.scheduleRender();
   }
   getViewType() {
     return VIEW_TYPE_GANTT;
@@ -12457,11 +12724,11 @@ var GanttView = class extends PowerPackView {
     const resolved = await this.resolveView();
     if (this.isStale(token)) return;
     const active = container.ownerDocument.activeElement;
-    if (active instanceof HTMLElement && container.contains(active)) {
+    if ((active == null ? void 0 : active.instanceOf(HTMLElement)) && container.contains(active)) {
       const id = active.getAttribute("data-bpp-id");
       if (id) this.focusBarId = id;
     }
-    this.pendingCenterDay = this.scrollEl && this.lastRenderPx > 0 ? (this.scrollEl.scrollLeft + this.scrollEl.clientWidth / 2) / this.lastRenderPx : null;
+    this.pendingCenterDay = this.scrollEl && this.lastRenderPx > 0 ? this.lastAxisStartDay + (this.scrollEl.scrollLeft + this.scrollEl.clientWidth / 2) / this.lastRenderPx : null;
     this.captureSearchState();
     (_a = this.arrowObserver) == null ? void 0 : _a.disconnect();
     this.arrowObserver = null;
@@ -12510,8 +12777,8 @@ var GanttView = class extends PowerPackView {
       "Drag a bar to move it \u2022 Drag its right edge to resize \u2022 Drag the dot after a bar onto another bar to make it a dependency \u2022 Click an arrow to remove it"
     );
     renderContextControls(container, this.plugin, resolved, () => void this.render());
-    renderRollupBar(container, this.plugin, resolved.rows);
     const rows = filterRowsByText(resolved.rows, this.searchQuery);
+    renderRollupBar(container, this.plugin, rows);
     const rowByPath = /* @__PURE__ */ new Map();
     const input = rows.map((row) => {
       rowByPath.set(row.id, row);
@@ -12522,7 +12789,11 @@ var GanttView = class extends PowerPackView {
         end: valueToDateString(row.scope.get(endProp))
       };
     });
-    const model = buildGantt(input, 1, MAX_AXIS_DAYS);
+    this.lastMinDays = this.paddedDays();
+    const model = buildGantt(input, 1, MAX_AXIS_DAYS, {
+      anchorDay: toDayNumber(todayIso()),
+      minDays: this.lastMinDays
+    });
     if (model.bars.length === 0) {
       if (this.searchQuery) {
         this.renderEmptyState(container, {
@@ -12533,19 +12804,24 @@ var GanttView = class extends PowerPackView {
             void this.render();
           } }]
         });
+      } else if (resolved.rows.length === 0) {
+        this.renderNoRowsState(container, resolved);
       } else {
         this.renderEmptyState(container, {
           title: "Nothing on the timeline yet",
-          body: `No notes have a "${startProp}" date. Pick the start property in the toolbar, or add "${startProp}: 2026-01-01" to a note's frontmatter to place it here.`,
+          body: `No notes have a "${startProp}" date. Pick the start property in the toolbar, or add "${startProp}: ${todayIso()}" to a note's frontmatter to place it here.`,
           actions: [{ label: "Open settings", onClick: () => this.openSettings() }]
         });
       }
       return;
     }
+    const anyEnd = resolved.rows.some((row) => valueToDateString(row.scope.get(endProp)) !== null);
+    if (!anyEnd) this.renderMissingEndHint(container, keys, startProp, endProp);
     const deps = this.computeDeps(resolved.rows, model, dependsProp);
     this.renderChart(container, model, rowByPath, startProp, endProp, deps);
     if (this.pendingCenterDay !== null && this.scrollEl) {
-      this.scrollEl.scrollLeft = Math.max(0, this.pendingCenterDay * this.zoomPx - this.scrollEl.clientWidth / 2);
+      const offset = this.pendingCenterDay - this.lastAxisStartDay;
+      this.scrollEl.scrollLeft = Math.max(0, offset * this.zoomPx - this.scrollEl.clientWidth / 2);
     }
     this.pendingCenterDay = null;
     if (this.focusBarId) {
@@ -12567,12 +12843,14 @@ var GanttView = class extends PowerPackView {
     }
   }
   renderChart(container, model, rowByPath, startProp, endProp, deps) {
-    var _a;
+    var _a, _b;
     const total = model.days.length;
     const px = this.zoomPx;
     const scroll = container.createDiv({ cls: "bpp-gantt-scroll" });
     this.scrollEl = scroll;
     this.lastRenderPx = px;
+    this.lastAxisStartDay = (_a = toDayNumber(model.days[0])) != null ? _a : 0;
+    this.lastAxisDays = model.days.length;
     const chart = scroll.createDiv({ cls: "bpp-gantt" });
     chart.setCssProps({ "--bpp-track-width": `${total * px}px` });
     const axis = chart.createDiv({ cls: "bpp-gantt-axis" });
@@ -12590,7 +12868,7 @@ var GanttView = class extends PowerPackView {
     const svg = chart.createSvg("svg", { cls: "bpp-gantt-links" });
     const draw = () => this.drawArrows(chart, svg, deps);
     draw();
-    const RO = (_a = chart.ownerDocument.defaultView) == null ? void 0 : _a.ResizeObserver;
+    const RO = (_b = chart.ownerDocument.defaultView) == null ? void 0 : _b.ResizeObserver;
     if (RO) {
       this.arrowObserver = new RO(() => draw());
       this.arrowObserver.observe(chart);
@@ -12841,7 +13119,7 @@ var GanttView = class extends PowerPackView {
       this.endInteraction();
       if (evt.type === "pointercancel") return;
       const hit = dot.ownerDocument.elementFromPoint(evt.clientX, evt.clientY);
-      const targetEl = hit instanceof Element ? hit.closest("[data-bpp-id]") : null;
+      const targetEl = hit ? hit.closest("[data-bpp-id]") : null;
       const targetId = targetEl == null ? void 0 : targetEl.getAttribute("data-bpp-id");
       if (!targetId || targetId === row.id) return;
       const target = this.allRows.find((r) => r.id === targetId);
@@ -12860,7 +13138,7 @@ var GanttView = class extends PowerPackView {
     }
   }
   renderBar(chart, bar, px, todayOffset, row, startProp, endProp, deps) {
-    var _a, _b;
+    var _a, _b, _c;
     const rowEl = chart.createDiv({ cls: "bpp-gantt-row" });
     const openMenu = row ? (a) => this.openBarMenu(a, row, startProp, endProp, deps) : null;
     const conflictsWith = (_a = deps.conflictsOf.get(bar.id)) != null ? _a : [];
@@ -12920,7 +13198,15 @@ ${warning}`);
     }
     const barEl = track.createDiv({ cls: "bpp-gantt-bar" });
     barEl.setCssProps({ left: `${bar.startIndex * px}px`, width: `${Math.max(1, bar.span) * px}px` });
-    barEl.setAttr("title", `${bar.name}: ${bar.startDate} \u2192 ${bar.endDate}`);
+    if (bar.clippedStart) barEl.addClass("is-clipped-start");
+    if (bar.clippedEnd) barEl.addClass("is-clipped-end");
+    if (bar.inverted) {
+      barEl.addClass("is-inverted");
+      const stored = (_c = valueToDateString(row == null ? void 0 : row.scope.get(endProp))) != null ? _c : "";
+      barEl.setAttr("title", `${bar.name}: ends ${stored}, before it starts (${bar.startDate}). Drag the right edge or set the end date to fix it.`);
+    } else {
+      barEl.setAttr("title", `${bar.name}: ${bar.startDate} \u2192 ${bar.endDate}`);
+    }
     barEl.setAttr("data-bpp-id", bar.id);
     if (row) this.applyColorRule(barEl, row);
     if (row && openMenu) {
@@ -13029,7 +13315,7 @@ ${warning}`);
   /** Right-click menu on a Gantt bar — a non-drag path to set the dates, plus the
    * shared note actions (open / edit field / rename / delete). */
   openBarMenu(anchor, row, startProp, endProp, deps) {
-    if (anchor instanceof MouseEvent) anchor.preventDefault();
+    if (isMouseAnchor(anchor)) anchor.preventDefault();
     const after = () => void this.render();
     const menu = new import_obsidian13.Menu();
     menu.addItem(
@@ -13094,12 +13380,32 @@ ${warning}`);
       }
     }).open();
   }
+  /** Shown when no row has the end property: every bar is a one-day sliver. Offers the
+   * first plausible end-date property in the vault as a one-click fix. */
+  renderMissingEndHint(container, keys, startProp, endProp) {
+    const lower = new Map(keys.map((k) => [k.toLowerCase(), k]));
+    const suggestion = ["end", "due", "deadline", "finish", "end_date", "enddate", "due_date", "duedate", "scheduled"].map((name) => lower.get(name)).find((key) => key !== void 0 && key !== endProp && key !== startProp);
+    const hint = container.createDiv({ cls: "bpp-gantt-hint" });
+    hint.createSpan({ text: `No notes have an "${endProp}" date, so every bar is one day long. Pick the end property in the toolbar.` });
+    if (!suggestion) return;
+    const btn = hint.createEl("button", { text: `Use "${suggestion}"`, cls: "mod-cta" });
+    btn.addEventListener("click", () => {
+      this.plugin.settings.ganttEndProp = suggestion;
+      void this.plugin.saveSettings({ invalidateResolved: false }).then(() => this.render());
+    });
+  }
   async applyMove(row, startProp, endProp, deltaDays) {
     const startRaw = row.scope.get(startProp);
     const endRaw = row.scope.get(endProp);
     const startIso = valueToDateString(startRaw);
     if (!startIso) return void this.render();
     const endIso = valueToDateString(endRaw);
+    const startDay = toDayNumber(startIso);
+    const endDay = toDayNumber(endIso);
+    if (startDay !== null && endDay !== null && endDay < startDay) {
+      new import_obsidian13.Notice(`"${row.name}" ends before it starts. Drag its right edge or set the end date first.`);
+      return void this.render();
+    }
     const moved = moveBarDates(startIso, endIso, deltaDays);
     const writes = [{ key: startProp, value: rescheduleDateValue(startRaw, moved.start) }];
     if (moved.end !== null) writes.push({ key: endProp, value: rescheduleDateValue(endRaw, moved.end) });
@@ -13473,8 +13779,8 @@ var HierarchyView = class extends PowerPackView {
       "Drag a row onto another to reparent it \u2022 Drop on the top strip to make it top-level \u2022 \u22EF opens actions"
     );
     renderContextControls(container, this.plugin, resolved, () => void this.render());
-    renderRollupBar(container, this.plugin, resolved.rows);
     const rows = filterRowsByText(resolved.rows, this.searchQuery);
+    renderRollupBar(container, this.plugin, rows);
     const rowById = new Map(rows.map((row) => [row.id, row]));
     const knownPaths = new Set(this.plugin.getNotesSnapshot().map((n) => n.path));
     const orders = /* @__PURE__ */ new Map();
@@ -13505,13 +13811,15 @@ var HierarchyView = class extends PowerPackView {
           } }]
         });
       } else {
-        this.renderEmptyState(container, {
-          title: "Nothing to outline yet",
-          body: `No notes are nested. Pick the parent property in the toolbar, or add "${parentProp}: Projects/My Project.md" to a note's frontmatter to nest it under another.`,
-          actions: [{ label: "Open settings", onClick: () => this.openSettings() }]
-        });
+        this.renderNoRowsState(container, resolved);
       }
       return;
+    }
+    if (!this.searchQuery && inputs.every((input) => !input.parentRef)) {
+      container.createDiv({
+        cls: "bpp-muted bpp-outline-flat-hint",
+        text: `No note is nested yet. Drag a row onto another, or add "${parentProp}: [[Parent note]]" to a note's frontmatter.`
+      });
     }
     this.renderRootDropZone(container, parentProp);
     const list = container.createDiv({ cls: "bpp-tree" });
@@ -13739,7 +14047,7 @@ var HierarchyView = class extends PowerPackView {
   // ---- menu + mutations -----------------------------------------------------
   openTreeMenu(anchor, row, id, forest, parentProp) {
     var _a;
-    if (anchor instanceof MouseEvent) anchor.preventDefault();
+    if (isMouseAnchor(anchor)) anchor.preventDefault();
     const after = () => void this.render();
     const menu = new import_obsidian14.Menu();
     menu.addItem((i) => i.setTitle("Add child note").setIcon("plus").onClick(() => void this.addChildNote(id, parentProp)));
@@ -13984,12 +14292,7 @@ var PivotView = class extends PowerPackView {
           ]
         });
       } else {
-        const s = this.plugin.settings;
-        this.renderEmptyState(container, {
-          title: "Nothing to pivot yet",
-          body: `Pick a row and column property (currently row "${s.pivotRowProp}" \xD7 column "${s.pivotColProp}") that your notes actually use, or open settings to change them.`,
-          actions: [{ label: "Open settings", onClick: () => this.openSettings() }]
-        });
+        this.renderNoRowsState(container, resolved);
       }
       this.restoreDrill();
       return;
@@ -14413,11 +14716,7 @@ var DashboardView = class extends PowerPackView {
           ]
         });
       } else {
-        this.renderEmptyState(container, {
-          title: "Nothing to summarize yet",
-          body: `The dashboard groups notes by "${this.plugin.settings.dashboardGroupBy}". Add that property to some notes, or open settings to group by a different one.`,
-          actions: [{ label: "Open settings", onClick: () => this.openSettings() }]
-        });
+        this.renderNoRowsState(container, resolved);
       }
       this.restoreDrill();
       return;
@@ -14759,11 +15058,7 @@ var FeedView = class extends PowerPackView {
           ]
         });
       } else {
-        this.renderEmptyState(container, {
-          title: "Nothing on the timeline yet",
-          body: `The feed groups notes by "${this.plugin.settings.feedDateProp}". Notes with no date collect in an Undated section \u2014 if it's empty, add a date property or change the Date control.`,
-          actions: [{ label: "Open settings", onClick: () => this.openSettings() }]
-        });
+        this.renderNoRowsState(container, resolved);
       }
       return;
     }
@@ -14846,7 +15141,7 @@ var FeedView = class extends PowerPackView {
     this.addOverflowButton(item, row.name, openMenu);
   }
   openItemMenu(anchor, row) {
-    if (anchor instanceof MouseEvent) anchor.preventDefault();
+    if (isMouseAnchor(anchor)) anchor.preventDefault();
     const menu = new import_obsidian15.Menu();
     this.addCommonRowMenuItems(menu, row, this.plugin.settings.kanbanCardFields, () => void this.render());
     this.showMenuAtAnchor(menu, anchor);
@@ -15129,6 +15424,12 @@ var BasesPowerPackPlugin = class extends import_obsidian16.Plugin {
     /** Broken expressions already reported this session, so a re-render doesn't
      * repeat the notice. */
     this.reportedExpressionErrors = /* @__PURE__ */ new Set();
+    /** True while Power Pack's settings tab is showing (set by the tab itself). */
+    this.settingsTabOpen = false;
+    /** A broken-expression notice was held back while settings was open. */
+    this.heldExpressionNotice = false;
+    /** Active-base problems already reported, keyed by path + reason. */
+    this.reportedBaseErrors = /* @__PURE__ */ new Set();
     /** Set once the body-read failure notice has been shown this session. */
     this.reportedBodyReadFailures = false;
     /** Non-leaf hosts (the native Bases view) subscribed to plugin-wide refreshes via
@@ -15137,6 +15438,12 @@ var BasesPowerPackPlugin = class extends import_obsidian16.Plugin {
     /** Pending old→new path mappings from rename events, flushed together. */
     this.renameRetargets = /* @__PURE__ */ new Map();
     this.renameFlushTimer = null;
+    /**
+     * Coalesces bursts: a settings text box saves on every keystroke, and each refresh
+     * re-resolves every open view (a full vault pass on a big vault). Waits for a 200ms
+     * quiet gap, so typing a filter expression costs one rebuild, not one per letter.
+     */
+    this.refreshViewsSoon = (0, import_obsidian16.debounce)(() => this.refreshViewsNow(), 200, true);
     /**
      * True when data.json exists but could neither be read nor copied aside.
      * Every save is then skipped for the session: the first one would replace
@@ -15173,6 +15480,17 @@ var BasesPowerPackPlugin = class extends import_obsidian16.Plugin {
         } else {
           this.invalidateSnapshot();
         }
+        if (file instanceof import_obsidian16.TFile && oldPath === this.settings.activeBasePath) {
+          this.settings.activeBasePath = file.path;
+          void this.saveSettings().then(() => this.refreshViews());
+        }
+      })
+    );
+    this.registerEvent(
+      this.app.vault.on("create", (file) => {
+        if (!(file instanceof import_obsidian16.TFile) || file.path !== this.settings.activeBasePath) return;
+        this.invalidateResolved();
+        this.refreshViews();
       })
     );
     this.registerEvent(
@@ -15205,7 +15523,7 @@ var BasesPowerPackPlugin = class extends import_obsidian16.Plugin {
     });
     this.addCommand({
       id: "open-kanban-view",
-      name: "Open Kanban view (Lite)",
+      name: "Open Kanban view",
       callback: () => void this.activateView(VIEW_TYPE_KANBAN)
     });
     this.addCommand({
@@ -15251,10 +15569,14 @@ var BasesPowerPackPlugin = class extends import_obsidian16.Plugin {
     this.addCommand({
       id: "convert-dataview-query",
       name: "Convert a Dataview query to a base (Premium)",
-      checkCallback: (checking) => {
-        if (!this.settings.isPro) return false;
-        if (!checking) new DqlConvertModal(this.app, this).open();
-        return true;
+      // Always listed, like the Premium view commands: a Lite user who reads about the
+      // converter must be able to find it (and learn it needs Premium).
+      callback: () => {
+        if (!this.settings.isPro) {
+          new import_obsidian16.Notice("Converting Dataview queries is a Premium feature. Add a license key in the settings to unlock it.");
+          return;
+        }
+        new DqlConvertModal(this.app, this).open();
       }
     });
     this.addCommand({
@@ -15281,6 +15603,7 @@ var BasesPowerPackPlugin = class extends import_obsidian16.Plugin {
     window.basesPowerPack = this.api;
   }
   onunload() {
+    this.refreshViewsSoon.cancel();
     if (this.renameFlushTimer !== null) {
       window.clearTimeout(this.renameFlushTimer);
       this.renameFlushTimer = null;
@@ -15481,15 +15804,32 @@ var BasesPowerPackPlugin = class extends import_obsidian16.Plugin {
       const first = refusals[0];
       detail = ` (${missed} couldn't be restored${first ? `: "${first.name}": ${first.reason}` : ""})`;
     }
-    new import_obsidian16.Notice(`Undid "${entry.label}" \u2014 restored ${ok} note${ok === 1 ? "" : "s"}${detail}.`, missed > 0 ? 8e3 : void 0);
+    new import_obsidian16.Notice(`Undid: ${entry.label} \u2014 restored ${ok} note${ok === 1 ? "" : "s"}${detail}.`, missed > 0 ? 8e3 : void 0);
   }
   /** Tell the user, once per distinct source, that an expression the view
    * depends on doesn't compile (it would otherwise just empty the view). */
   noticeBrokenExpression(where, source, error, effect = "so it matches nothing") {
+    if (this.settingsTabOpen) {
+      this.heldExpressionNotice = true;
+      return;
+    }
     const id = `${where}\0${source}`;
     if (this.reportedExpressionErrors.has(id)) return;
     this.reportedExpressionErrors.add(id);
     new import_obsidian16.Notice(`Bases Power Pack: ${where} has an expression that can't be read, ${effect}: ${source} (${error}).`, 1e4);
+  }
+  /** Whether a notice was held since the last call (and reset the flag). */
+  takeHeldExpressionNotice() {
+    const held = this.heldExpressionNotice;
+    this.heldExpressionNotice = false;
+    return held;
+  }
+  /** Say once per distinct problem that the active base can't be used (views show nothing). */
+  noticeBrokenBase(path, error) {
+    const id = `${path}\0${error.replace(/\s*\(.*$/s, "")}`;
+    if (this.reportedBaseErrors.has(id)) return;
+    this.reportedBaseErrors.add(id);
+    new import_obsidian16.Notice(`Bases Power Pack: the base "${path}" can't be used because ${error}. The views show nothing until it's fixed or you choose another base.`, 1e4);
   }
   /**
    * Say, once per session, that some notes' bodies couldn't be read: their
@@ -15619,13 +15959,23 @@ status: ${status}
           created++;
         }
       }
-      this.settings.kanbanGroupBy = "status";
-      this.settings.kanbanQuickAddFolder = folder;
+      const changes = [];
+      if (this.settings.kanbanGroupBy !== "status") {
+        changes.push(`now grouped by status (was "${this.settings.kanbanGroupBy}")`);
+        this.settings.kanbanGroupBy = "status";
+      }
+      if (!this.settings.kanbanQuickAddFolder) this.settings.kanbanQuickAddFolder = folder;
       await this.saveSettings();
       await this.activateView(VIEW_TYPE_KANBAN);
       this.refreshViews();
+      const hidden = this.settings.isPro && (this.settings.activeBasePath !== "" || this.settings.activeFilterId !== "" || this.settings.rowSource === "tasks");
+      const parts = [
+        created > 0 ? `Kanban board ready \u2014 added ${created} sample note${created === 1 ? "" : "s"} in "${folder}"` : "Opened your Kanban board",
+        ...changes
+      ];
       new import_obsidian16.Notice(
-        created > 0 ? `Kanban board ready \u2014 added ${created} sample note${created === 1 ? "" : "s"} in "${folder}".` : "Opened your Kanban board (grouped by status)."
+        parts.join(", ") + "." + (hidden ? " Your active base, saved filter or task rows may hide the samples." : ""),
+        hidden || changes.length > 0 ? 8e3 : void 0
       );
     } catch (error) {
       new import_obsidian16.Notice(`Bases Power Pack: could not create the board (${String(error)}).`);
@@ -15648,11 +15998,16 @@ status: ${status}
    * the metadataCache listener and stack duplicates on every keystroke.
    */
   refreshViews() {
+    this.refreshViewsSoon();
+  }
+  refreshViewsNow() {
     var _a;
     for (const viewType of ALL_VIEW_TYPES) {
       for (const leaf of this.app.workspace.getLeavesOfType(viewType)) {
         const view = leaf.view;
-        void ((_a = view.render) == null ? void 0 : _a.call(view));
+        void Promise.resolve((_a = view.render) == null ? void 0 : _a.call(view)).catch((error) => {
+          console.error(`Bases Power Pack: refreshing the ${viewType} view failed`, error);
+        });
       }
     }
     for (const cb of [...this.refreshCallbacks]) {
@@ -15706,6 +16061,17 @@ status: ${status}
     const data = await this.readStoredSettings();
     const loaded = data !== null && typeof data === "object" ? data : {};
     this.settings = Object.assign({}, DEFAULT_SETTINGS, loaded);
+    const defaults = DEFAULT_SETTINGS;
+    const target = this.settings;
+    for (const [key, fallback] of Object.entries(defaults)) {
+      let value = target[key];
+      if (typeof fallback === "number" && typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) {
+        value = Number(value);
+        target[key] = value;
+      }
+      const ok = Array.isArray(fallback) ? Array.isArray(value) : fallback !== null && typeof fallback === "object" ? value !== null && typeof value === "object" && !Array.isArray(value) : typeof fallback === "number" ? typeof value === "number" && Number.isFinite(value) : typeof value === typeof fallback;
+      if (!ok || value === fallback) target[key] = structuredClone(fallback);
+    }
     this.settings.purchaseUrl = DEFAULT_SETTINGS.purchaseUrl;
     this.settings.savedFilters = sanitizeSavedFilters(this.settings.savedFilters);
     this.settings.kanbanColumnSets = sanitizeColumnSets(this.settings.kanbanColumnSets);

@@ -45,6 +45,24 @@ export interface KanbanColumn {
 	rows: Row[];
 }
 
+const WORKFLOW_STAGES: string[][] = [
+	["inbox", "idea", "ideas", "someday", "icebox", "new", "backlog"],
+	["todo", "to do", "to-do", "open", "planned", "next", "ready", "not started", "up next"],
+	["in progress", "in-progress", "doing", "active", "wip", "started", "ongoing", "working"],
+	["blocked", "waiting", "on hold", "on-hold", "paused"],
+	["review", "in review", "reviewing", "qa", "testing", "verify"],
+	[],
+	["done", "complete", "completed", "shipped", "closed", "finished", "resolved"],
+	["cancelled", "canceled", "archived", "won't do", "wontfix", "dropped"],
+];
+const UNKNOWN_STAGE = 5;
+const STAGE_OF = new Map(WORKFLOW_STAGES.flatMap((names, stage) => names.map((n) => [n, stage] as const)));
+
+/** Where a column value sits in a typical workflow; unknown values go just before Done. */
+export function workflowStage(name: string): number {
+	return STAGE_OF.get(name.trim().toLowerCase()) ?? UNKNOWN_STAGE;
+}
+
 export function buildKanbanColumns(rows: Row[], options: BuildKanbanColumnsOptions): KanbanColumn[] {
 	const groupBy = options.groupBy || "status";
 	// Keep the raw (trimmed) query — rowMatchesText normalizes values itself, and
@@ -76,11 +94,16 @@ export function buildKanbanColumns(rows: Row[], options: BuildKanbanColumnsOptio
 
 	const entries = Array.from(columns.entries());
 	const order = options.columnOrder ?? [];
-	if (order.length > 0) {
-		const rank = new Map(order.map((name, index) => [name, index]));
-		// Stable sort: listed columns by their rank, everything else keeps insertion order after.
-		entries.sort((a, b) => (rank.get(a[0]) ?? Infinity) - (rank.get(b[0]) ?? Infinity));
-	}
+	const rank = new Map(order.map((name, index) => [name, index]));
+	// Stable sort: listed columns by their rank first. The rest go in workflow order
+	// (Backlog → To do → In progress → Review → Done), not in whatever order the vault
+	// happened to list the notes, which put Done before In progress on a fresh board.
+	entries.sort((a, b) => {
+		const ra = rank.get(a[0]);
+		const rb = rank.get(b[0]);
+		if (ra !== undefined || rb !== undefined) return (ra ?? Infinity) - (rb ?? Infinity);
+		return workflowStage(a[0]) - workflowStage(b[0]);
+	});
 
 	return entries.map(([name, items]) => ({
 		name,
@@ -138,9 +161,15 @@ export function reorderColumns(order: string[], moved: string, target: string): 
 	return without;
 }
 
+/** Fixed hues for the common workflow stages, so Done reads green and In progress amber
+ * everywhere (by hash, "Done" and "In progress" both landed on the same lime). */
+const STAGE_HUES = [215, 200, 35, 0, 270, -1, 140, 330];
+
 /** Stable hue (0–359) for a column value, so a given status always gets the same
  * color across renders without any configuration. */
 export function columnHue(name: string): number {
+	const stageHue = STAGE_HUES[workflowStage(name)];
+	if (stageHue !== undefined && stageHue >= 0) return stageHue;
 	let hash = 0;
 	for (let i = 0; i < name.length; i++) {
 		hash = (hash * 31 + name.charCodeAt(i)) >>> 0;

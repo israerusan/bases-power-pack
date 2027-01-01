@@ -1,4 +1,5 @@
 import { FuzzySuggestModal, Menu, Notice, type App } from "obsidian";
+import { isMouseAnchor } from "./rowActions";
 import type { Row } from "../model/row";
 import {
 	addDependency,
@@ -59,6 +60,32 @@ export class GanttView extends PowerPackView {
 	 * metadata render doesn't snap the timeline back to day 0 AND a zoom change keeps the
 	 * same date centered instead of restoring a now-meaningless pixel offset. */
 	private pendingCenterDay: number | null = null;
+	/** Day number of the last rendered axis's first column: the centre day is stored as
+	 * an absolute day, so a window that moves between renders doesn't jump the view. */
+	private lastAxisStartDay = 0;
+	/** The axis padding the last render used (0 when it ran in a hidden tab). */
+	private lastMinDays = 0;
+	/** Columns on the last rendered axis. */
+	private lastAxisDays = 0;
+
+	/** Days needed to fill the pane at the current zoom (the name column is 160px). */
+	private paddedDays(): number {
+		return Math.ceil(Math.max(0, this.contentEl.clientWidth - 160 - 24) / this.zoomPx);
+	}
+
+	/** A pane revealed, resized or un-hidden needs a different padding: re-render then,
+	 * or a plan rendered in a background tab stays squeezed into a sliver. */
+	onResize(): void {
+		const padded = this.paddedDays();
+		if (padded === this.lastMinDays) return;
+		// Padding only matters while the plan is narrower than the pane (old or new width):
+		// a wide chart would otherwise rebuild on every step of a divider drag.
+		if (this.lastAxisDays > Math.max(padded, this.lastMinDays)) {
+			this.lastMinDays = padded;
+			return;
+		}
+		this.scheduleRender();
+	}
 	/** A keyboard move/resize is being written; see the bar keydown handler. */
 	private keyMovePending = false;
 	/** Bar to re-focus after the next render — set by the keyboard move/resize
@@ -128,7 +155,7 @@ export class GanttView extends PowerPackView {
 		// the explicit render had already consumed focusBarId, dropping focus to
 		// the body). Same pattern as captureSearchState().
 		const active = container.ownerDocument.activeElement;
-		if (active instanceof HTMLElement && container.contains(active)) {
+		if (active?.instanceOf(HTMLElement) && container.contains(active)) {
 			const id = active.getAttribute("data-bpp-id");
 			if (id) this.focusBarId = id;
 		}
@@ -137,7 +164,7 @@ export class GanttView extends PowerPackView {
 		// zoom (px-per-day) changed between renders.
 		this.pendingCenterDay =
 			this.scrollEl && this.lastRenderPx > 0
-				? (this.scrollEl.scrollLeft + this.scrollEl.clientWidth / 2) / this.lastRenderPx
+				? this.lastAxisStartDay + (this.scrollEl.scrollLeft + this.scrollEl.clientWidth / 2) / this.lastRenderPx
 				: null;
 
 		this.captureSearchState();
@@ -200,9 +227,9 @@ export class GanttView extends PowerPackView {
 		);
 
 		renderContextControls(container, this.plugin, resolved, () => void this.render());
-		renderRollupBar(container, this.plugin, resolved.rows);
-
+		// Roll-ups summarise what the view shows, so they follow the search box.
 		const rows = filterRowsByText(resolved.rows, this.searchQuery);
+		renderRollupBar(container, this.plugin, rows);
 		const rowByPath = new Map<string, Row>();
 		const input = rows.map((row) => {
 			rowByPath.set(row.id, row);
@@ -214,7 +241,13 @@ export class GanttView extends PowerPackView {
 			};
 		});
 
-		const model = buildGantt(input, 1, MAX_AXIS_DAYS);
+		// Pad a short plan to the pane's width (the name column is 160px), so two weeks
+		// of work doesn't sit in a sliver with the rest of the pane blank.
+		this.lastMinDays = this.paddedDays();
+		const model = buildGantt(input, 1, MAX_AXIS_DAYS, {
+			anchorDay: toDayNumber(todayIso()),
+			minDays: this.lastMinDays,
+		});
 		if (model.bars.length === 0) {
 			if (this.searchQuery) {
 				this.renderEmptyState(container, {
@@ -222,15 +255,24 @@ export class GanttView extends PowerPackView {
 					body: "No notes match the current search.",
 					actions: [{ label: "Clear search", onClick: () => { this.searchQuery = ""; void this.render(); } }],
 				});
+			} else if (resolved.rows.length === 0) {
+				this.renderNoRowsState(container, resolved);
 			} else {
 				this.renderEmptyState(container, {
 					title: "Nothing on the timeline yet",
-					body: `No notes have a "${startProp}" date. Pick the start property in the toolbar, or add "${startProp}: 2026-01-01" to a note's frontmatter to place it here.`,
+					body: `No notes have a "${startProp}" date. Pick the start property in the toolbar, or add "${startProp}: ${todayIso()}" to a note's frontmatter to place it here.`,
 					actions: [{ label: "Open settings", onClick: () => this.openSettings() }],
 				});
 			}
 			return;
 		}
+
+		// Every bar one day long because nothing carries the end property: say so, and
+		// offer the likely property instead of leaving a column of slivers unexplained.
+		// Judged on the whole base, not the search results: a search can match only
+		// end-less notes while the rest of the base has end dates.
+		const anyEnd = resolved.rows.some((row) => valueToDateString(row.scope.get(endProp)) !== null);
+		if (!anyEnd) this.renderMissingEndHint(container, keys, startProp, endProp);
 
 		const deps = this.computeDeps(resolved.rows, model, dependsProp);
 		this.renderChart(container, model, rowByPath, startProp, endProp, deps);
@@ -239,7 +281,8 @@ export class GanttView extends PowerPackView {
 		// current px scale). For a same-scale background render this reproduces the old
 		// scrollLeft exactly; across a zoom change it keeps the viewed date centered.
 		if (this.pendingCenterDay !== null && this.scrollEl) {
-			this.scrollEl.scrollLeft = Math.max(0, this.pendingCenterDay * this.zoomPx - this.scrollEl.clientWidth / 2);
+			const offset = this.pendingCenterDay - this.lastAxisStartDay;
+			this.scrollEl.scrollLeft = Math.max(0, offset * this.zoomPx - this.scrollEl.clientWidth / 2);
 		}
 		this.pendingCenterDay = null;
 
@@ -281,6 +324,8 @@ export class GanttView extends PowerPackView {
 		const scroll = container.createDiv({ cls: "bpp-gantt-scroll" });
 		this.scrollEl = scroll;
 		this.lastRenderPx = px;
+		this.lastAxisStartDay = toDayNumber(model.days[0]) ?? 0;
+		this.lastAxisDays = model.days.length;
 		const chart = scroll.createDiv({ cls: "bpp-gantt" });
 		chart.setCssProps({ "--bpp-track-width": `${total * px}px` });
 
@@ -578,7 +623,8 @@ export class GanttView extends PowerPackView {
 			this.endInteraction();
 			if (evt.type === "pointercancel") return;
 			const hit = dot.ownerDocument.elementFromPoint(evt.clientX, evt.clientY);
-			const targetEl = hit instanceof Element ? hit.closest<HTMLElement>("[data-bpp-id]") : null;
+			// No `instanceof Element`: in a pop-out the hit belongs to that window's realm.
+			const targetEl = hit ? hit.closest<HTMLElement>("[data-bpp-id]") : null;
 			const targetId = targetEl?.getAttribute("data-bpp-id");
 			if (!targetId || targetId === row.id) return;
 			const target = this.allRows.find((r) => r.id === targetId);
@@ -679,7 +725,17 @@ export class GanttView extends PowerPackView {
 
 		const barEl = track.createDiv({ cls: "bpp-gantt-bar" });
 		barEl.setCssProps({ left: `${bar.startIndex * px}px`, width: `${Math.max(1, bar.span) * px}px` });
-		barEl.setAttr("title", `${bar.name}: ${bar.startDate} → ${bar.endDate}`);
+		if (bar.clippedStart) barEl.addClass("is-clipped-start");
+		// The drawn right edge is the window edge, not the real end: dragging it would
+		// shift a date the user can't see. The CSS hides its resize handle.
+		if (bar.clippedEnd) barEl.addClass("is-clipped-end");
+		if (bar.inverted) {
+			barEl.addClass("is-inverted");
+			const stored = valueToDateString(row?.scope.get(endProp)) ?? "";
+			barEl.setAttr("title", `${bar.name}: ends ${stored}, before it starts (${bar.startDate}). Drag the right edge or set the end date to fix it.`);
+		} else {
+			barEl.setAttr("title", `${bar.name}: ${bar.startDate} → ${bar.endDate}`);
+		}
 		barEl.setAttr("data-bpp-id", bar.id);
 		if (row) this.applyColorRule(barEl, row);
 
@@ -815,7 +871,7 @@ export class GanttView extends PowerPackView {
 	/** Right-click menu on a Gantt bar — a non-drag path to set the dates, plus the
 	 * shared note actions (open / edit field / rename / delete). */
 	private openBarMenu(anchor: MouseEvent | HTMLElement, row: Row, startProp: string, endProp: string, deps: GanttDeps): void {
-		if (anchor instanceof MouseEvent) anchor.preventDefault();
+		if (isMouseAnchor(anchor)) anchor.preventDefault();
 		const after = (): void => void this.render();
 		const menu = new Menu();
 		menu.addItem((i) =>
@@ -882,12 +938,36 @@ export class GanttView extends PowerPackView {
 		}).open();
 	}
 
+	/** Shown when no row has the end property: every bar is a one-day sliver. Offers the
+	 * first plausible end-date property in the vault as a one-click fix. */
+	private renderMissingEndHint(container: HTMLElement, keys: string[], startProp: string, endProp: string): void {
+		const lower = new Map(keys.map((k) => [k.toLowerCase(), k]));
+		const suggestion = ["end", "due", "deadline", "finish", "end_date", "enddate", "due_date", "duedate", "scheduled"]
+			.map((name) => lower.get(name))
+			.find((key): key is string => key !== undefined && key !== endProp && key !== startProp);
+		const hint = container.createDiv({ cls: "bpp-gantt-hint" });
+		hint.createSpan({ text: `No notes have an "${endProp}" date, so every bar is one day long. Pick the end property in the toolbar.` });
+		if (!suggestion) return;
+		const btn = hint.createEl("button", { text: `Use "${suggestion}"`, cls: "mod-cta" });
+		btn.addEventListener("click", () => {
+			this.plugin.settings.ganttEndProp = suggestion;
+			void this.plugin.saveSettings({ invalidateResolved: false }).then(() => this.render());
+		});
+	}
+
 	private async applyMove(row: Row, startProp: string, endProp: string, deltaDays: number): Promise<void> {
 		const startRaw = row.scope.get(startProp);
 		const endRaw = row.scope.get(endProp);
 		const startIso = valueToDateString(startRaw);
 		if (!startIso) return void this.render();
 		const endIso = valueToDateString(endRaw);
+		const startDay = toDayNumber(startIso);
+		const endDay = toDayNumber(endIso);
+		if (startDay !== null && endDay !== null && endDay < startDay) {
+			// Moving would keep the broken range and still draw a one-day bar.
+			new Notice(`"${row.name}" ends before it starts. Drag its right edge or set the end date first.`);
+			return void this.render();
+		}
 		const moved = moveBarDates(startIso, endIso, deltaDays);
 		// One write for both endpoints: a single undo entry, and a faithful inverse
 		// (start and end are distinct keys, so no same-key-twice ambiguity).

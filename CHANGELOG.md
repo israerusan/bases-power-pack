@@ -3,6 +3,75 @@
 All notable changes to Bases Power Pack are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [1.32.0] - 2026-12-31
+
+A polish release: a first-hour walkthrough in Obsidian plus three more rounds of
+outside-model review (Codex, Copilot, Claude), aimed at what a new user sees and
+what breaks quietly.
+
+### Fixed
+- **A broken or missing `.base` file no longer shows every note in the vault.** If
+  the active base couldn't be read (deleted, invalid YAML, not a base), the views
+  silently dropped its filters. They now show nothing, say why next to the base
+  name, and point you at the file or the setting.
+- **A typo in a base filter no longer shows every note.** An unknown operator such as
+  `adn:` used to count as "no constraint"; it is now reported like any other
+  broken base. An empty `filters:`, `and:` or `not:` still means no constraint.
+- **Renaming or moving the active base keeps the views working**: the setting
+  follows the file instead of pointing at the old path.
+- **Views moved to a pop-out window work fully.** Right-click menus, Gantt
+  dependency drags and touch drags failed in pop-outs.
+- **Gantt: one old note no longer pushes everything off the timeline.** When your
+  dates span more than two years, the timeline is placed around today; items
+  outside it are counted, and a bar that starts earlier is cut at the edge.
+- **Gantt: an end date before the start is flagged** (dashed red outline, with the
+  real dates in the tooltip) instead of being drawn as a normal one-day bar. Moving
+  it is refused until it's fixed; dragging its right edge repairs it.
+- **Typing an expression in settings no longer stacks error pop-ups.** Every
+  half-typed prefix used to raise its own 10-second notice. The field now turns red
+  with the error in its tooltip, and a still-broken expression is reported once
+  when you close settings. Settings edits also repaint open views once you pause
+  typing, not on every keystroke.
+- **The native Bases "Kanban" view explains an empty board in its own terms**
+  (set the view's Group by) instead of showing an internal property name and
+  pointing at Power Pack settings that can't change it.
+- **Empty views say the real reason.** Outline, Pivot, Dashboard, Feed, Gallery,
+  Calendar and Gantt now tell "the base or saved filter matches no notes" apart
+  from "your notes lack this property". Outline also explains nesting when nothing
+  is nested yet.
+- **"Card detail fields" updates open views immediately.**
+- **"New Kanban board" no longer silently re-points your board.** It keeps your
+  quick-add folder, says when it changes the group-by, and warns when an active
+  base, saved filter or task rows may hide the sample cards.
+- **Reordering or moving a column while searching or hiding Done keeps the hidden
+  columns in place**, and a newly added column always lands at the far right.
+- **Roll-ups follow the search box**, summarising the cards you're looking at.
+- **Colored calendar events are readable** in every hue (white on yellow and green
+  was about 2:1 contrast).
+- A view closed while it was still loading can no longer repaint afterwards, and a
+  failed background repaint is logged instead of vanishing.
+- A hand-edited `data.json` with a wrong-typed value no longer crashes a view.
+- "Copy YAML" in the Dataview converter says when the clipboard refuses.
+
+### Changed
+- **Fresh boards run in workflow order** — Backlog, To do, In progress, Review,
+  Done — instead of the order the vault listed the notes. A column order you set
+  by dragging still wins.
+- **Common stages have fixed colors** everywhere: Done green, In progress amber,
+  Blocked red, Review purple. ("Done" and "In progress" used to share a lime.)
+- **Gantt fills the pane** for a short plan, and when no note has the end property
+  it says so and offers a one-click switch (for example to `due`).
+- Column titles stay on one line (long ones end in "…", full name on hover).
+- Calendar's previous/next buttons are proper icons; chart titles are sentence case.
+- The Dataview converter command is always listed; on Lite it explains it's Premium.
+- "(Lite)" is gone from the Kanban command and settings heading.
+- Expression fields in settings (filters, color rules, FLATTEN, pivot and dashboard
+  values, card formula, roll-ups) show a red outline when they can't be read.
+- Release assets are just `main.js`, `manifest.json` and `styles.css`.
+
+### Internal
+- The settings schema and defaults moved to `src/settingsSchema.ts`.
+
 ## [1.31.0] - 2026-12-31
 
 A hardening release: four rounds of outside-model review (Codex, Copilot) plus

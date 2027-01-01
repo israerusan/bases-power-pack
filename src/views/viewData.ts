@@ -1,3 +1,4 @@
+import { filterNodeError } from "../query/filter";
 import { App, Notice, TFile, normalizePath, getAllTags, parseYaml } from "obsidian";
 import type BasesPowerPackPlugin from "../main";
 import { writableFieldKey, type RawNote, type Row } from "../model/row";
@@ -55,15 +56,40 @@ export function listBaseFiles(app: App): TFile[] {
 
 /** Read and parse a `.base` file into a BaseDefinition, or null on any failure. */
 export async function loadBaseDefinition(app: App, path: string): Promise<BaseDefinition | null> {
-	if (!path) return null;
+	const result = await readBaseDefinition(app, path);
+	return "def" in result ? result.def : null;
+}
+
+/**
+ * Read and parse a `.base` file, saying why when it can't be used. A missing file,
+ * a read error, broken YAML or a non-mapping document is an error, never an empty
+ * definition: an empty one has no filters, so the views would show every note.
+ */
+export async function readBaseDefinition(app: App, path: string): Promise<{ def: BaseDefinition } | { error: string }> {
 	const file = app.vault.getAbstractFileByPath(path);
-	if (!(file instanceof TFile)) return null;
+	if (!(file instanceof TFile)) return { error: "the file no longer exists" };
+	let raw: string;
 	try {
-		const raw = await app.vault.read(file);
-		return normalizeBaseDefinition(parseYaml(raw));
-	} catch {
-		return null;
+		raw = await app.vault.read(file);
+	} catch (error) {
+		return { error: `it couldn't be read (${error instanceof Error ? error.message : String(error)})` };
 	}
+	let parsed: unknown;
+	try {
+		parsed = parseYaml(raw);
+	} catch (error) {
+		// First line only: the YAML parser appends the source line and a caret marker.
+		const detail = (error instanceof Error ? error.message : String(error)).split("\n")[0].trim();
+		return { error: `its YAML is invalid (${detail})` };
+	}
+	// An empty file is a valid, empty base. Anything else must be a mapping.
+	if (parsed !== null && parsed !== undefined && (typeof parsed !== "object" || Array.isArray(parsed))) {
+		return { error: "it isn't a base (expected a YAML mapping)" };
+	}
+	const def = normalizeBaseDefinition(parsed);
+	const filterError = filterNodeError(def.filters);
+	if (filterError !== null) return { error: filterError };
+	return { def };
 }
 
 export interface WriteOptions {
@@ -575,6 +601,9 @@ export interface ResolvedView {
 	/** True when the rows are checkbox lines rather than whole notes — views use
 	 * it to label themselves and to skip note-only affordances. */
 	taskRows: boolean;
+	/** Why the active base couldn't be used. Set only with `rows: []`: a base that
+	 * can't be read shows nothing rather than every note in the vault. */
+	baseError?: string;
 }
 
 /**
@@ -637,7 +666,22 @@ export async function resolveViewRows(
 	if (s.inlineFields || s.rowSource === "tasks") await plugin.bodyIndex.ensure();
 	const notes = enrichNotes(app, plugin, plugin.getNotesSnapshot());
 
-	const def = (await loadBaseDefinition(app, s.activeBasePath)) ?? emptyBaseDefinition();
+	let def = emptyBaseDefinition();
+	if (s.activeBasePath) {
+		const loaded = await readBaseDefinition(app, s.activeBasePath);
+		if ("error" in loaded) {
+			plugin.noticeBrokenBase(s.activeBasePath, loaded.error);
+			return {
+				rows: [],
+				def,
+				baseLabel: baseLabelOf(s.activeBasePath),
+				filterLabel: null,
+				taskRows: s.rowSource === "tasks",
+				baseError: loaded.error,
+			};
+		}
+		def = loaded.def;
+	}
 
 	let extra: FilterNode = null;
 	let filterLabel: string | null = null;
@@ -686,6 +730,10 @@ export async function resolveViewRows(
 			? { expression: s.flattenExpression, as: s.flattenAs, keepEmpty: s.flattenKeepEmpty }
 			: null,
 	});
-	const baseLabel = s.activeBasePath ? s.activeBasePath.split("/").pop()!.replace(/\.base$/, "") : null;
+	const baseLabel = s.activeBasePath ? baseLabelOf(s.activeBasePath) : null;
 	return { rows, def, baseLabel, filterLabel, taskRows: s.rowSource === "tasks" };
+}
+
+function baseLabelOf(path: string): string {
+	return (path.split("/").pop() ?? path).replace(/\.base$/, "");
 }

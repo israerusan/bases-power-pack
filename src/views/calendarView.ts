@@ -1,4 +1,5 @@
-import { Menu, Notice } from "obsidian";
+import { Menu, Notice, setIcon } from "obsidian";
+import { isMouseAnchor } from "./rowActions";
 import type { Row } from "../model/row";
 import type { CalendarViewMode } from "../settings";
 import { PowerPackView } from "./abstractView";
@@ -66,7 +67,7 @@ export class CalendarView extends PowerPackView {
 					"Drag a note to any day to reschedule it",
 					"Click a day to create a note already dated",
 					"Month, week, and agenda layouts",
-					"Overdue section + colour-by-property",
+					"Overdue section + color-by-property",
 				]
 			);
 			return;
@@ -88,9 +89,9 @@ export class CalendarView extends PowerPackView {
 			"Drag an event to another day to reschedule • Hover a day and click + to add a note • ⋯ opens actions"
 		);
 		renderContextControls(container, this.plugin, resolved, () => void this.render());
-		renderRollupBar(container, this.plugin, resolved.rows);
-
+		// Roll-ups summarise what the view shows, so they follow the search box.
 		const rows = filterRowsByText(resolved.rows, this.searchQuery);
+		renderRollupBar(container, this.plugin, rows);
 		this.rows = rows;
 		const byDay = this.collectByDay(rows, dateProp);
 		if (this.mode === "agenda") this.renderAgenda(container, byDay, dateProp);
@@ -107,10 +108,12 @@ export class CalendarView extends PowerPackView {
 					body: "No notes match the current search.",
 					actions: [{ label: "Clear search", onClick: () => { this.searchQuery = ""; void this.render(); } }],
 				});
+			} else if (resolved.rows.length === 0) {
+				this.renderNoRowsState(container, resolved);
 			} else {
 				this.renderEmptyState(container, {
 					title: "No dated notes yet",
-					body: `Nothing has a "${dateProp}" date. Pick the date property in the toolbar, add "${dateProp}: 2026-01-01" to a note, or hover a day and click + to create one.`,
+					body: `Nothing has a "${dateProp}" date. Pick the date property in the toolbar, add "${dateProp}: ${todayIso()}" to a note, or hover a day and click + to create one.`,
 					actions: [{ label: "Open settings", onClick: () => this.openSettings() }],
 				});
 			}
@@ -136,9 +139,11 @@ export class CalendarView extends PowerPackView {
 		addMode("agenda", "Agenda");
 
 		const nav = toolbar.createDiv({ cls: "bpp-cal-nav" });
-		const prev = nav.createEl("button", { cls: "clickable-icon", text: "‹", attr: { "aria-label": "Previous" } });
+		const prev = nav.createEl("button", { cls: "clickable-icon bpp-cal-step", attr: { "aria-label": "Previous" } });
+		setIcon(prev, "chevron-left");
 		const today = nav.createEl("button", { text: "Today" });
-		const next = nav.createEl("button", { cls: "clickable-icon", text: "›", attr: { "aria-label": "Next" } });
+		const next = nav.createEl("button", { cls: "clickable-icon bpp-cal-step", attr: { "aria-label": "Next" } });
+		setIcon(next, "chevron-right");
 		prev.addEventListener("click", () => this.shift(-1));
 		next.addEventListener("click", () => this.shift(1));
 		today.addEventListener("click", () => {
@@ -319,7 +324,7 @@ export class CalendarView extends PowerPackView {
 	/** Action menu for a calendar event — reachable by right-click, the "⋯" button
 	 * (touch), or the keyboard. Reschedules via a prompt (no drag), plus shared actions. */
 	private openEventMenu(anchor: MouseEvent | HTMLElement, row: Row, dateProp: string): void {
-		if (anchor instanceof MouseEvent) anchor.preventDefault();
+		if (isMouseAnchor(anchor)) anchor.preventDefault();
 		const after = (): void => void this.render();
 		const menu = new Menu();
 		menu.addItem((i) =>

@@ -108,11 +108,7 @@ export class DashboardView extends PowerPackView {
 					],
 				});
 			} else {
-				this.renderEmptyState(container, {
-					title: "Nothing to summarize yet",
-					body: `The dashboard groups notes by "${this.plugin.settings.dashboardGroupBy}". Add that property to some notes, or open settings to group by a different one.`,
-					actions: [{ label: "Open settings", onClick: () => this.openSettings() }],
-				});
+				this.renderNoRowsState(container, resolved);
 			}
 			this.restoreDrill();
 			return;

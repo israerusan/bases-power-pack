@@ -1,4 +1,5 @@
 import { Menu } from "obsidian";
+import { isMouseAnchor } from "./rowActions";
 import type { Row } from "../model/row";
 import { PowerPackView } from "./abstractView";
 import { formatCardField } from "../query/kanban";
@@ -75,11 +76,7 @@ export class GalleryView extends PowerPackView {
 					],
 				});
 			} else {
-				this.renderEmptyState(container, {
-					title: "No notes to show",
-					body: "This view has no notes yet. Add notes (or adjust your active base / saved filter) to populate the gallery. Notes without a cover image get a neat placeholder.",
-					actions: [{ label: "Open settings", onClick: () => this.openSettings() }],
-				});
+				this.renderNoRowsState(container, resolved);
 			}
 			return;
 		}
@@ -149,7 +146,7 @@ export class GalleryView extends PowerPackView {
 	}
 
 	private openCardMenu(anchor: MouseEvent | HTMLElement, row: Row): void {
-		if (anchor instanceof MouseEvent) anchor.preventDefault();
+		if (isMouseAnchor(anchor)) anchor.preventDefault();
 		const menu = new Menu();
 		this.addCommonRowMenuItems(menu, row, this.plugin.settings.kanbanCardFields, () => void this.render());
 		this.showMenuAtAnchor(menu, anchor);

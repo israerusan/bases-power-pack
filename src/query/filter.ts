@@ -38,9 +38,40 @@ export function evaluateFilter(node: FilterNode, scope: EvalScope): boolean {
 		return node.or.some((child) => evaluateFilter(child, scope));
 	}
 	if ("not" in node) {
+		// An empty `not:` is no constraint (like an empty filter), not "exclude everything".
+		if (node.not === null || node.not === undefined) return true;
 		return !evaluateFilter(node.not, scope);
 	}
 	return true;
+}
+
+/**
+ * Why a filter tree can't be evaluated as written, or null when it's well formed.
+ * The evaluator treats an unknown shape as "no constraint", which is right for an
+ * empty filter but wrong for a typo: `filters: { adn: [...] }` would show every note.
+ */
+export function filterNodeError(node: unknown): string | null {
+	if (node === null || node === undefined || typeof node === "string") return null;
+	if (Array.isArray(node)) {
+		for (const child of node) {
+			const error = filterNodeError(child);
+			if (error) return error;
+		}
+		return null;
+	}
+	if (typeof node !== "object") return `a filter condition must be text, not ${typeof node === "number" ? "a number" : typeof node}`;
+	const keys = Object.keys(node);
+	if (keys.length === 0) return null; // `filters: {}` — no constraint, like a missing filter
+	if (keys.length !== 1 || !["and", "or", "not"].includes(keys[0])) {
+		const shown = keys.length === 0 ? "an empty group" : `"${keys.join('", "')}"`;
+		return `its filters use ${shown} where "and", "or" or "not" was expected`;
+	}
+	const record = node as Record<string, unknown>;
+	const key = keys[0];
+	if (key === "not") return filterNodeError(record.not);
+	if (record[key] === null || record[key] === undefined) return null; // `and:` with no items: no constraint
+	if (!Array.isArray(record[key])) return `its "${key}" filter must be a list of conditions`;
+	return filterNodeError(record[key]);
 }
 
 /** Combine two filter nodes with AND, dropping empties. */

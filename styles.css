@@ -187,7 +187,17 @@
   min-width: 0;
 }
 
+/* One line: the hover-only column buttons still take width, which wrapped short
+   names like "In progress" onto two lines. Long names ellipsize (full name in the tooltip). */
+.bpp-kanban-column-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
 .bpp-column-actions {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -904,10 +914,10 @@
 }
 
 .bpp-cal-event.is-colored {
-  /* Match the Kanban column-hue fill (same S/L) and use the theme's on-accent
-     text token instead of a hardcoded #fff so the hue reads identically across views. */
-  background: hsl(var(--bpp-col-hue, 210) 55% 55%);
-  color: var(--text-on-accent);
+  /* Deep fill + pale text of the same hue, like the card avatars: white on a 55%
+     lightness fill was ~2:1 contrast for yellow/green/cyan hues, unreadable. */
+  background: hsl(var(--bpp-col-hue, 210) 45% 32%);
+  color: hsl(var(--bpp-col-hue, 210) 60% 93%);
 }
 
 /* Agenda */
@@ -1802,7 +1812,11 @@ table.bpp-pivot {
   margin: 0 0 var(--bpp-space-4);
   font-size: var(--bpp-font-lg);
   color: var(--text-normal);
-  text-transform: capitalize;
+}
+
+/* Sentence case ("Count by status"), not Title Case on every word. */
+.bpp-chart-title::first-letter {
+  text-transform: uppercase;
 }
 
 .bpp-chart-note {
@@ -2737,11 +2751,6 @@ th.bpp-drillable:hover {
 }
 
 /* Kanban rendered as a native Bases view: pad + scroll within the Bases container. */
-.bpp-bases-kanban {
-  padding: 10px;
-  overflow-x: auto;
-  min-height: 120px;
-}
 
 /* Analytics: toolbar button + modal panel */
 .bpp-analytics-btn {
@@ -2907,4 +2916,70 @@ th.bpp-drillable:hover {
   overflow: auto;
   padding: 10px 12px;
   white-space: pre;
+}
+
+/* Gantt: no row has the end property, so every bar is a one-day sliver. */
+.bpp-gantt-hint {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 4px 0 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-s);
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-size: 0.85em;
+}
+
+/* An end date before the start: drawn as one day, flagged so it isn't mistaken for valid. */
+.bpp-gantt-bar.is-inverted {
+  background: transparent;
+  border: 2px dashed var(--text-error);
+}
+
+/* Starts before the visible window: square, faded left end. */
+.bpp-gantt-bar.is-clipped-start {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 2px dotted var(--background-primary);
+}
+
+/* The active base can't be read: say so next to its name. */
+.bpp-context-error {
+  color: var(--text-error);
+  font-size: 0.85em;
+}
+
+/* Settings: an expression field that doesn't parse (error text in its tooltip). */
+input.bpp-expr-invalid {
+  border-color: var(--text-error);
+  box-shadow: 0 0 0 1px var(--text-error);
+}
+
+/* Mouse devices: the column's overflow button is hidden (opacity 0) until hover, but
+   it still took 28px and squeezed the title ("In progr…"). Take it out of the layout
+   until the header is hovered or focused. Touch devices keep it always visible. */
+@media (hover: hover) {
+  /* Collapsed, not display:none, so Tab can still reach it (focus-within expands it). */
+  .bpp-kanban-column-head:not(:hover):not(:focus-within) .bpp-overflow {
+    width: 0;
+    min-width: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+}
+
+/* Ends after the visible window: no resize handle (the drawn edge isn't the real end). */
+.bpp-gantt-bar.is-clipped-end {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.bpp-gantt-bar.is-clipped-end .bpp-gantt-handle {
+  display: none;
+}
+
+/* The column overflow button is opacity 0 until hover (shared rule); show it on header hover. */
+.bpp-kanban-column-head:hover .bpp-overflow,
+.bpp-kanban-column-head:focus-within .bpp-overflow {
+  opacity: 1;
 }

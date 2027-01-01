@@ -18,13 +18,27 @@ export interface GanttBar {
 	span: number;
 	startDate: string;
 	endDate: string;
+	/** The stored end is before the start: drawn as a one-day bar, flagged in the view. */
+	inverted?: boolean;
+	/** The bar starts before the visible window, so its left end is cut off. */
+	clippedStart?: boolean;
+	/** The bar ends after the visible window: its drawn right edge isn't its real end. */
+	clippedEnd?: boolean;
 }
 
 export interface GanttModel {
 	days: string[]; // ISO YYYY-MM-DD, one per column
 	bars: GanttBar[];
 	skipped: number; // rows without a valid start date
-	offAxis: number; // rows with a valid start date that falls beyond the clamped window
+	offAxis: number; // rows with a valid start date that falls outside the clamped window
+}
+
+export interface GanttWindowOptions {
+	/** Day number to keep in view when the data spans more than `maxDays`
+	 * (normally today). Without it the window starts at the earliest bar. */
+	anchorDay?: number | null;
+	/** Pad the axis to at least this many days, so a short plan still fills the pane. */
+	minDays?: number;
 }
 
 /** Parse a value to a UTC day number (days since epoch), or null. */
@@ -89,9 +103,11 @@ export function moveBarDates(
  */
 export function resizeBarEnd(start: string, end: string | null, deltaDays: number): string {
 	const startDay = toDayNumber(start);
-	const base = end && toDayNumber(end) !== null ? end : start;
-	const baseDay = toDayNumber(base);
-	if (startDay === null || baseDay === null) return end ?? start;
+	if (startDay === null) return end ?? start;
+	// Grow from the edge the user sees: an end before the start is drawn at the start,
+	// so dragging it resizes from there (and repairs the inverted range).
+	const endDay = toDayNumber(end);
+	const baseDay = endDay === null ? startDay : Math.max(startDay, endDay);
 	const next = Math.max(startDay, baseDay + deltaDays);
 	return dayNumberToIso(next);
 }
@@ -120,10 +136,17 @@ export function normalizeProgress(raw: unknown): number | null {
 
 /**
  * Build the Gantt model. Bars without an end use `defaultSpanDays`. The axis is
- * clamped to `maxDays` columns starting at the earliest bar so a stray
- * far-future date can't produce a runaway grid.
+ * clamped to `maxDays` columns so a stray far-off date can't produce a runaway grid.
+ * The window starts at the earliest bar, unless the data is wider than `maxDays`
+ * and `anchorDay` is given: then it is placed so that day stays in view (one note
+ * from years ago must not push every current item off the axis).
  */
-export function buildGantt(input: GanttInput[], defaultSpanDays = 1, maxDays = 120): GanttModel {
+export function buildGantt(
+	input: GanttInput[],
+	defaultSpanDays = 1,
+	maxDays = 120,
+	windowOptions: GanttWindowOptions = {}
+): GanttModel {
 	const bars: Array<GanttBar & { startDay: number; endDay: number }> = [];
 	let skipped = 0;
 
@@ -134,8 +157,10 @@ export function buildGantt(input: GanttInput[], defaultSpanDays = 1, maxDays = 1
 			continue;
 		}
 		let endDay = toDayNumber(row.end);
+		const inverted = endDay !== null && endDay < startDay;
 		if (endDay === null || endDay < startDay) endDay = startDay + Math.max(0, defaultSpanDays - 1);
 		bars.push({
+			...(inverted ? { inverted: true } : {}),
 			id: row.id,
 			name: row.name,
 			startIndex: 0,
@@ -157,30 +182,57 @@ export function buildGantt(input: GanttInput[], defaultSpanDays = 1, maxDays = 1
 		if (b.startDay < minDay) minDay = b.startDay;
 		if (b.endDay > maxEnd) maxEnd = b.endDay;
 	}
-	const maxDay = Math.min(maxEnd, minDay + maxDays - 1);
+	let windowStart = minDay;
+	const anchor = windowOptions.anchorDay;
+	if (maxEnd - minDay + 1 > maxDays && anchor !== null && anchor !== undefined && Number.isFinite(anchor)) {
+		// Anchor a quarter of the way in: some recent past, mostly what's ahead.
+		const wanted = anchor - Math.floor(maxDays / 4);
+		windowStart = Math.max(minDay, Math.min(wanted, maxEnd - maxDays + 1));
+		// Today can sit in a gap between far-apart items: then the window would hold no
+		// bar at all. Centre it on the item nearest today instead.
+		const windowEnd = windowStart + maxDays - 1;
+		if (!bars.some((b) => b.startDay <= windowEnd && b.endDay >= windowStart)) {
+			let nearest = bars[0];
+			let best = Infinity;
+			for (const b of bars) {
+				const distance = anchor < b.startDay ? b.startDay - anchor : anchor > b.endDay ? anchor - b.endDay : 0;
+				if (distance < best) {
+					best = distance;
+					nearest = b;
+				}
+			}
+			windowStart = Math.max(minDay, Math.min(nearest.startDay - Math.floor(maxDays / 4), maxEnd - maxDays + 1));
+		}
+	}
+	let maxDay = Math.min(maxEnd, windowStart + maxDays - 1);
+	const minDays = Math.min(maxDays, Math.max(0, Math.floor(windowOptions.minDays ?? 0)));
+	if (maxDay - windowStart + 1 < minDays) maxDay = windowStart + minDays - 1;
 
 	const days: string[] = [];
-	for (let d = minDay; d <= maxDay; d++) days.push(dayNumberToIso(d));
+	for (let d = windowStart; d <= maxDay; d++) days.push(dayNumberToIso(d));
 
 	let offAxis = 0;
 	const finalBars: GanttBar[] = [];
 	for (const b of bars) {
-		// A valid bar whose start falls past the clamped axis can't be placed — it
-		// would sit thousands of px beyond the track. Count it separately from
-		// no-date rows so the view can explain the real reason ("outside the range").
-		if (b.startDay > maxDay) {
+		// A valid bar entirely outside the clamped axis can't be placed — it would sit
+		// thousands of px off the track. Count it separately from no-date rows so the
+		// view can explain the real reason ("outside the range").
+		if (b.startDay > maxDay || b.endDay < windowStart) {
 			offAxis++;
 			continue;
 		}
-		const startIndex = b.startDay - minDay;
-		const clampedSpan = Math.min(b.span, maxDay - b.startDay + 1);
+		const visibleStart = Math.max(b.startDay, windowStart);
+		const clampedSpan = Math.min(b.endDay, maxDay) - visibleStart + 1;
 		finalBars.push({
 			id: b.id,
 			name: b.name,
-			startIndex,
+			startIndex: visibleStart - windowStart,
 			span: Math.max(1, clampedSpan),
 			startDate: b.startDate,
 			endDate: b.endDate,
+			...(b.inverted ? { inverted: true } : {}),
+			...(b.startDay < windowStart ? { clippedStart: true } : {}),
+			...(b.endDay > maxDay ? { clippedEnd: true } : {}),
 		});
 	}
 

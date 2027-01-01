@@ -86,6 +86,12 @@ export function renderContextControls(
 		cls: "bpp-muted",
 		text: resolved.baseLabel ? `Base: ${resolved.baseLabel}` : "Base: all notes",
 	});
+	if (resolved.baseError) {
+		bar.createSpan({
+			cls: "bpp-context-error",
+			text: `can't be used: ${resolved.baseError}. Fix the file or choose another base in settings.`,
+		});
+	}
 
 	if (!plugin.settings.isPro) return;
 

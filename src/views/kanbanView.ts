@@ -1,6 +1,8 @@
+import type { ResolvedView } from "./viewData";
+import { filterRowsByText } from "../query/search";
 import { Notice } from "obsidian";
 import type { Row } from "../model/row";
-import { PowerPackView } from "./abstractView";
+import { PowerPackView, noRowsMessage } from "./abstractView";
 import { isRowDone, type KanbanSort } from "../query/kanban";
 import { buildCsv, buildMarkdownBoard, buildMarkdownTable } from "../query/export";
 import { computeAnalytics } from "../query/analytics";
@@ -19,6 +21,23 @@ export const VIEW_TYPE_KANBAN = "bpp-kanban-view";
  * native Bases view is the other host of the same renderer.
  */
 export class KanbanView extends PowerPackView {
+	/** The last resolve, so the empty board can say WHY it's empty (base error, no match). */
+	private lastResolved: ResolvedView | null = null;
+
+	/** An empty board over zero rows is a base / filter / no-notes problem, not a
+	 * property one; null lets the board show its own "add a status" guidance. */
+	emptyBoardMessage(): { title: string; body: string; actions?: Array<{ label: string; onClick: () => void }> } | null {
+		const resolved = this.lastResolved;
+		if (!resolved || resolved.rows.length > 0) return null;
+		const message = noRowsMessage(resolved);
+		if (!message.fixInSettings && !resolved.taskRows) return null;
+		return {
+			title: message.title,
+			body: message.body,
+			...(message.fixInSettings ? { actions: [{ label: "Open settings", onClick: () => this.openSettings() }] } : {}),
+		};
+	}
+
 	/** The shared board renderer. Built lazily so its host closes over a fully-constructed
 	 * view; owns all board DOM + interaction state. */
 	private _board: KanbanBoard | null = null;
@@ -126,6 +145,7 @@ export class KanbanView extends PowerPackView {
 	async render(): Promise<void> {
 		const token = ++this.renderToken;
 		const resolved = await this.resolveView();
+		this.lastResolved = resolved;
 		if (this.isStale(token)) return;
 
 		const groupBy = this.plugin.settings.kanbanGroupBy || "status";
@@ -159,8 +179,9 @@ export class KanbanView extends PowerPackView {
 
 		renderContextControls(container, this.plugin, resolved, () => void this.render());
 		this.renderLiteControls(container);
-		renderRollupBar(container, this.plugin, resolved.rows);
-		this.renderHintBar(container, "kanban", "Drag a card between two others to reorder it • Drag to another column to change status • ⋯ for more actions • Undo reverses the last change");
+		// Roll-ups summarise what the board shows, so they follow the search box.
+		renderRollupBar(container, this.plugin, filterRowsByText(resolved.rows, this.searchQuery));
+		this.renderHintBar(container, "kanban", `Drag a card between two others to reorder it • Drag to another column to change ${groupBy} • ⋯ for more actions • Undo reverses the last change`);
 
 		// Hand the board one immutable snapshot to render + plan against.
 		const input: BoardInput = {

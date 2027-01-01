@@ -1,4 +1,5 @@
 import { ItemView, Menu, Notice, TFile, WorkspaceLeaf, debounce, type Debouncer } from "obsidian";
+import { isMouseAnchor } from "./rowActions";
 import type BasesPowerPackPlugin from "../main";
 import type { Row } from "../model/row";
 import { formatCardField } from "../query/kanban";
@@ -37,7 +38,9 @@ export interface ExportOption {
 export abstract class PowerPackView extends ItemView {
 	protected plugin: BasesPowerPackPlugin;
 	protected renderToken = 0;
-	private readonly scheduleRender: Debouncer<[], void>;
+	/** Set by onClose: a render still awaiting its resolve must not paint a closed view. */
+	private closed = false;
+	protected readonly scheduleRender: Debouncer<[], void>;
 	private readonly searchDebounce: Debouncer<[], void>;
 
 	/** The live quick-search query, managed by renderManagedSearch(). */
@@ -75,6 +78,7 @@ export abstract class PowerPackView extends ItemView {
 	abstract render(): Promise<void>;
 
 	async onOpen(): Promise<void> {
+		this.closed = false;
 		// Paint a skeleton immediately so the FIRST resolve (which reads the .base file
 		// and rebuilds rows) shows structured shimmer instead of a blank pane; render()
 		// clears it when the real content lands. A render that throws unexpectedly shows
@@ -87,6 +91,8 @@ export abstract class PowerPackView extends ItemView {
 			this.contentEl.addClass("bpp-view");
 			this.renderErrorState(this.contentEl, String(error));
 		}
+		// Closed while the first resolve was in flight: nothing to keep fresh.
+		if (this.closed) return;
 		this.registerEvent(this.app.metadataCache.on("changed", () => this.scheduleRender()));
 		// "changed" never fires for a delete or a rename (the plugin's own vault
 		// handlers patch the snapshot for both, but nothing repainted): a deleted
@@ -97,6 +103,9 @@ export abstract class PowerPackView extends ItemView {
 
 	async onClose(): Promise<void> {
 		// Drop any queued re-render so a late metadata event can't repaint a closed view.
+		this.closed = true;
+		// Invalidate any render still awaiting its resolve, so it can't paint afterwards.
+		this.renderToken++;
 		this.scheduleRender.cancel();
 		this.searchDebounce.cancel();
 		this.searchInputEl = null;
@@ -160,7 +169,7 @@ export abstract class PowerPackView extends ItemView {
 
 	/** True when a newer render has started since `token` was taken. */
 	protected isStale(token: number): boolean {
-		return token !== this.renderToken;
+		return this.closed || token !== this.renderToken;
 	}
 
 	/** The formulas of the base THIS view last rendered. Every menu and write of
@@ -409,6 +418,20 @@ export abstract class PowerPackView extends ItemView {
 	}
 
 	/**
+	 * The empty state for "the view has no rows at all", which is never a property
+	 * problem: the active base can't be read, the base / saved filter matches nothing,
+	 * or there are no notes. Views whose model can be empty for a property reason
+	 * (no dates, no values) check that separately with their own copy.
+	 */
+	protected renderNoRowsState(container: HTMLElement, resolved: ResolvedView): void {
+		const message = noRowsMessage(resolved);
+		this.renderEmptyState(container, {
+			...message,
+			actions: message.fixInSettings ? [{ label: "Open settings", onClick: () => this.openSettings() }] : [],
+		});
+	}
+
+	/**
 	 * Open a drill-down panel listing the notes behind a clicked mark (a pivot cell,
 	 * a dashboard bar, a KPI card…). Pass a *resolver* — a function that returns the
 	 * current rows for the thing that was clicked — rather than a fixed list, so the
@@ -523,7 +546,7 @@ export abstract class PowerPackView extends ItemView {
 		}
 
 		const openMenu = (anchor: MouseEvent | HTMLElement): void => {
-			if (anchor instanceof MouseEvent) anchor.preventDefault();
+			if (isMouseAnchor(anchor)) anchor.preventDefault();
 			const menu = new Menu();
 			this.addCommonRowMenuItems(menu, row, this.plugin.settings.kanbanCardFields, () => void this.render());
 			this.showMenuAtAnchor(menu, anchor);
@@ -585,4 +608,36 @@ export abstract class PowerPackView extends ItemView {
 		const enter = actions.createEl("button", { text: "Already purchased? Enter your license key" });
 		enter.addEventListener("click", () => this.openSettings());
 	}
+}
+
+/**
+ * What to say when a view has no rows at all. Never a property problem: the active base
+ * can't be used, the base / saved filter matches nothing, or there are no notes.
+ */
+export function noRowsMessage(resolved: ResolvedView): { title: string; body: string; fixInSettings: boolean } {
+	if (resolved.baseError) {
+		return {
+			title: "This base can't be used",
+			body: `The base "${resolved.baseLabel ?? ""}" can't be used because ${resolved.baseError}. Fix the file, or choose another base in settings.`,
+			fixInSettings: true,
+		};
+	}
+	const scope = [
+		resolved.baseLabel ? `the base "${resolved.baseLabel}"` : "",
+		resolved.filterLabel ? `the saved filter "${resolved.filterLabel}"` : "",
+	].filter(Boolean);
+	if (scope.length > 0) {
+		return {
+			title: "No matching notes",
+			body: `No notes pass ${scope.join(" and ")}. Loosen the filter, or choose another one.`,
+			fixInSettings: true,
+		};
+	}
+	return {
+		title: "No notes yet",
+		body: resolved.taskRows
+			? "No notes have checkbox tasks yet. Add a \"- [ ] task\" line to a note and it appears here."
+			: "Create a note and it appears here.",
+		fixInSettings: false,
+	};
 }

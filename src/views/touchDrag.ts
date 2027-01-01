@@ -213,7 +213,7 @@ export class TouchDragController {
 			if (before) beforeRowId = card.getAttribute("data-bpp-row");
 			else {
 				const next = card.nextElementSibling;
-				beforeRowId = next instanceof HTMLElement ? next.getAttribute("data-bpp-row") : null;
+				beforeRowId = next?.instanceOf(HTMLElement) ? next.getAttribute("data-bpp-row") : null;
 			}
 		}
 		return { columnName, laneKey, beforeRowId };
@@ -224,7 +224,8 @@ export class TouchDragController {
 	private hitTest(x: number, y: number): { cell: HTMLElement | null; card: HTMLElement | null; onSelf: boolean } {
 		const doc = this.activeCard?.ownerDocument;
 		const el = doc?.elementFromPoint(x, y);
-		if (!(el instanceof HTMLElement)) return { cell: null, card: null, onSelf: false };
+		// `instanceOf` (Obsidian's cross-window check): a pop-out's elements fail `instanceof`.
+		if (!el?.instanceOf(HTMLElement)) return { cell: null, card: null, onSelf: false };
 		const cell = el.closest<HTMLElement>("[data-bpp-col]");
 		let card = el.closest<HTMLElement>("[data-bpp-row]");
 		// Ignore the card being dragged as its own drop target.

@@ -1,4 +1,5 @@
 import { Menu, Notice } from "obsidian";
+import { isMouseAnchor } from "./rowActions";
 import type { Row } from "../model/row";
 import { PowerPackView } from "./abstractView";
 import { toNumber } from "../engine/expression";
@@ -89,9 +90,9 @@ export class HierarchyView extends PowerPackView {
 			"Drag a row onto another to reparent it • Drop on the top strip to make it top-level • ⋯ opens actions"
 		);
 		renderContextControls(container, this.plugin, resolved, () => void this.render());
-		renderRollupBar(container, this.plugin, resolved.rows);
-
+		// Roll-ups summarise what the view shows, so they follow the search box.
 		const rows = filterRowsByText(resolved.rows, this.searchQuery);
+		renderRollupBar(container, this.plugin, rows);
 		const rowById = new Map(rows.map((row) => [row.id, row]));
 		const knownPaths = new Set(this.plugin.getNotesSnapshot().map((n) => n.path));
 		const orders = new Map<string, number | null>();
@@ -119,13 +120,17 @@ export class HierarchyView extends PowerPackView {
 					actions: [{ label: "Clear search", onClick: () => { this.searchQuery = ""; void this.render(); } }],
 				});
 			} else {
-				this.renderEmptyState(container, {
-					title: "Nothing to outline yet",
-					body: `No notes are nested. Pick the parent property in the toolbar, or add "${parentProp}: Projects/My Project.md" to a note's frontmatter to nest it under another.`,
-					actions: [{ label: "Open settings", onClick: () => this.openSettings() }],
-				});
+				this.renderNoRowsState(container, resolved);
 			}
 			return;
+		}
+		// Notes, but none nested: a flat list reads as "the outline is broken" unless it
+		// says how nesting works.
+		if (!this.searchQuery && inputs.every((input) => !input.parentRef)) {
+			container.createDiv({
+				cls: "bpp-muted bpp-outline-flat-hint",
+				text: `No note is nested yet. Drag a row onto another, or add "${parentProp}: [[Parent note]]" to a note's frontmatter.`,
+			});
 		}
 
 		this.renderRootDropZone(container, parentProp);
@@ -396,7 +401,7 @@ export class HierarchyView extends PowerPackView {
 	// ---- menu + mutations -----------------------------------------------------
 
 	private openTreeMenu(anchor: MouseEvent | HTMLElement, row: Row, id: string, forest: Forest, parentProp: string): void {
-		if (anchor instanceof MouseEvent) anchor.preventDefault();
+		if (isMouseAnchor(anchor)) anchor.preventDefault();
 		const after = (): void => void this.render();
 		const menu = new Menu();
 		menu.addItem((i) => i.setTitle("Add child note").setIcon("plus").onClick(() => void this.addChildNote(id, parentProp)));

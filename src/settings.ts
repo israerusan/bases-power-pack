@@ -2,17 +2,15 @@ import { App, PluginSettingTab, Setting, type TextComponent } from "obsidian";
 import { FolderSuggest, StringSuggest } from "./views/inputSuggest";
 import type BasesPowerPackPlugin from "./main";
 import { VIEW_TYPE_KANBAN } from "./views/kanbanView";
-import { AGGREGATIONS, type Aggregation, type Rollup } from "./query/rollup";
-import { AUTOMATION_ACTION_TYPES, type AutomationActionType, type AutomationRule } from "./query/automation";
-import { type ColorRule } from "./query/colorRules";
-import {
-	type DashboardChartType,
-	type DistributionSort,
-} from "./query/dashboard";
-import { type PivotSort } from "./query/pivot";
-import { type FeedGranularity } from "./query/feed";
-import { type RowSource } from "./bases/resolveRows";
+import { AGGREGATIONS, type Aggregation } from "./query/rollup";
+import { AUTOMATION_ACTION_TYPES, type AutomationActionType } from "./query/automation";
 import { DqlConvertModal } from "./views/dqlModal";
+import { listBaseFiles } from "./views/viewData";
+import { expressionError } from "./engine/expression";
+import { genId } from "./settingsSchema";
+
+// The schema moved to settingsSchema.ts; re-exported so existing imports keep working.
+export * from "./settingsSchema";
 
 const ACTION_LABELS: Record<AutomationActionType, string> = {
 	set: "Set to value",
@@ -22,292 +20,6 @@ const ACTION_LABELS: Record<AutomationActionType, string> = {
 	toggle: "Toggle true/false",
 	copy: "Copy from property",
 };
-import { listBaseFiles } from "./views/viewData";
-
-export type CalendarViewMode = "month" | "week" | "agenda";
-export const CALENDAR_VIEW_MODES: CalendarViewMode[] = ["month", "week", "agenda"];
-
-export interface SavedFilter {
-	id: string;
-	name: string;
-	expression: string;
-}
-
-/** One column in a predefined {@link ColumnSet}. */
-export interface ColumnSetColumn {
-	name: string;
-	/** Hue "0"-"359" (matches kanbanColorOverrides), or "" for the auto/stable hue. */
-	hue: string;
-	/** When applied, this column's value becomes the board's "done" value. */
-	done: boolean;
-}
-
-/** A saved column layout — an ordered, colored column set applied as a fixed workflow. */
-export interface ColumnSet {
-	id: string;
-	name: string;
-	groupBy: string;
-	columns: ColumnSetColumn[];
-}
-
-/** One frontmatter default seeded by a {@link CardTemplate}. */
-export interface CardTemplateField {
-	key: string;
-	value: string;
-}
-
-/** A reusable card template — a named set of frontmatter defaults seeded into a new card
- * created from it (e.g. Bug → type: bug, priority: high). Offered on quick-add. */
-export interface CardTemplate {
-	id: string;
-	name: string;
-	fields: CardTemplateField[];
-}
-
-export interface BasesPowerPackSettings {
-	/** License */
-	licenseKey: string;
-	isPro: boolean;
-	licenseEmail: string;
-	purchaseUrl: string;
-
-	/** Kanban (lite) */
-	kanbanGroupBy: string;
-	/** The group value treated as "done" — drives the Kanban hide-done toggle and
-	 * the Outline's per-branch progress roll-up. */
-	kanbanDoneValue: string;
-	kanbanCardFields: string[];
-	kanbanQuickAddFolder: string;
-	/** User-added empty columns, keyed by the group-by property they belong to. */
-	kanbanExtraColumns: Record<string, string[]>;
-	/** Explicit column order per group-by property, set by dragging column headers. */
-	kanbanColumnOrder: Record<string, string[]>;
-	kanbanColorColumns: boolean;
-	/** Persisted board controls, keyed by group-by property — so "sort by due" and
-	 * "hide done" survive a view reopen / Obsidian restart instead of resetting
-	 * (they were session-only view fields before 1.11). */
-	kanbanSortBy: Record<string, string>;
-	kanbanHideDone: Record<string, boolean>;
-	/** Per-column-value WIP (work-in-progress) limits, keyed by column value
-	 * (like kanbanColorOverrides — a limit set for "Doing" applies to a "Doing"
-	 * column under any group-by property). */
-	kanbanWipLimits: Record<string, number>;
-	/** When true, a move that would push a column past its WIP limit is blocked
-	 * (rather than merely flagged). */
-	kanbanBlockOverWip: boolean;
-	/** Frontmatter property holding a card's manual rank, written by drag-to-reorder
-	 * in the default "Manual" sort. */
-	kanbanRankProp: string;
-	/** A second group-by property that splits the board by a second dimension. "" = flat
-	 * board. Picked from the board's Swimlanes control. */
-	kanbanSwimlaneBy: string;
-	/** How that second property is laid out: horizontal "lanes" (bands spanning the
-	 * columns) or nested "columns" (sub-columns within each column — multi-level
-	 * grouping, e.g. Status columns each split by Priority). */
-	kanbanSwimlaneLayout: "lanes" | "columns";
-	/** Frontmatter property holding a card's cover image (path / wikilink / markdown
-	 * image / URL). "" = no covers. Shares the Gallery's image-ref parsing. */
-	kanbanCardImageProp: string;
-	/** Columns collapsed to a narrow strip on the flat board, keyed by column value
-	 * (like kanbanWipLimits / kanbanColorOverrides). */
-	kanbanCollapsedColumns: Record<string, boolean>;
-	/** What a plain card click does: open the note in a tab (default), or in a
-	 * floating editor over the board. The card menu always offers both. */
-	kanbanCardClickAction: "tab" | "floating";
-	/** Predefined column layouts (ordered columns, each with a color + a done flag)
-	 * applied as a fixed workflow from the board's Column set control. */
-	kanbanColumnSets: ColumnSet[];
-	/** Reusable card templates: a new card can be seeded from one (frontmatter defaults),
-	 * offered as a picker on quick-add when any exist. */
-	kanbanCardTemplates: CardTemplate[];
-	/** Card layout — a numeric frontmatter property (0..{@link kanbanCardProgressMax})
-	 * rendered as a progress bar on each card. "" = no bar. */
-	kanbanCardProgressProp: string;
-	kanbanCardProgressMax: number;
-	/** A person/assignee frontmatter property rendered as a colored initials avatar on the
-	 * card head. "" = no avatar. */
-	kanbanCardAvatarProp: string;
-	/** A frontmatter property listing a card's dependencies (wikilinks/paths). A card with
-	 * a dependency that isn't "done" shows a Blocked badge. "" = off. */
-	kanbanDependsProp: string;
-	/** A frontmatter property linking a card to its parent, for nested cards: a parent card
-	 * shows a subtask count and an expandable list of its children. "" = off. */
-	kanbanSubtasksProp: string;
-	/** A completion-date property used by Analytics for throughput + cycle time. When empty
-	 * or unparseable, a done card's file mtime is used as the finish time. */
-	kanbanCompletedProp: string;
-
-	/** Feed / timeline (premium) */
-	feedDateProp: string;
-	feedGranularity: FeedGranularity;
-
-	/** Calendar (premium) */
-	calendarDateProp: string;
-	calendarViewMode: CalendarViewMode;
-	calendarColorProp: string;
-	calendarQuickAddFolder: string;
-
-	/** Gantt (premium) */
-	ganttStartProp: string;
-	ganttEndProp: string;
-	ganttProgressProp: string;
-	ganttMilestoneProp: string;
-
-	/** Hierarchy / Outline (premium) */
-	hierarchyParentProp: string;
-	hierarchyOrderProp: string;
-	hierarchyQuickAddFolder: string;
-
-	/** Pivot / matrix (premium) */
-	pivotRowProp: string;
-	pivotColProp: string;
-	pivotAggregation: Aggregation;
-	pivotValueExpr: string;
-	/** Axis key ordering: alphabetical, or by busiest-first. */
-	pivotSort: PivotSort;
-	/** Shade each cell by magnitude (a heat-map over the matrix). */
-	pivotHeat: boolean;
-
-	/** Dashboard / analytics (premium) */
-	dashboardGroupBy: string;
-	dashboardAggregation: Aggregation;
-	dashboardValueExpr: string;
-	dashboardChartType: DashboardChartType;
-	/** Slice ordering for the distribution chart. */
-	dashboardSort: DistributionSort;
-	/** Max categories charted before the tail folds into "Other" (0 = show all). */
-	dashboardTopN: number;
-
-	/** Gallery (premium) */
-	galleryImageProp: string;
-
-	/** Bases integration (premium) */
-	activeBasePath: string;
-
-	/** ---- Beyond Bases (premium): the data Bases itself cannot see ---- */
-	/** Read Dataview-style `key:: value` fields out of note BODIES and expose
-	 * them to every view, filter and formula exactly like frontmatter. Requires
-	 * reading note text, so it is opt-in. */
-	inlineFields: boolean;
-	/** Build rows from `- [ ]` checkbox LINES instead of whole notes. */
-	rowSource: RowSource;
-	/** Include completed tasks in the task row set. */
-	taskIncludeDone: boolean;
-	/** Include tasks nested under another task. */
-	taskIncludeSubtasks: boolean;
-	/** Allow `project.status` to read a property off the note a link points at,
-	 * and expose `file.inlinks` / `file.outlinks`. */
-	linkTraversal: boolean;
-	/** FLATTEN: an expression whose list value expands into one row per item. */
-	flattenExpression: string;
-	/** The identifier the flattened value binds to ("" = infer from the expression). */
-	flattenAs: string;
-	/** Keep rows whose flattened value is empty (the "unassigned" bucket). */
-	flattenKeepEmpty: boolean;
-
-	/** Saved filters (premium) */
-	savedFilters: SavedFilter[];
-	activeFilterId: string;
-
-	/** Roll-ups & formulas (premium) */
-	rollups: Rollup[];
-	cardFormula: string;
-
-	/** Move Rules automation (premium) */
-	automations: AutomationRule[];
-
-	/** Per-column-value color overrides (free), keyed by column value → hue (0–359). */
-	kanbanColorOverrides: Record<string, string>;
-
-	/** Rule-based color coding (premium): ordered expression→color rules applied to
-	 * cards / events / bars across every view. First matching rule wins. */
-	colorRules: ColorRule[];
-
-	/** Keys of the in-view tip bars (💡) a user has dismissed, persisted so a tip that
-	 * was waved away stays gone across restarts instead of re-nagging every launch. */
-	dismissedHints: string[];
-}
-
-export const DEFAULT_SETTINGS: BasesPowerPackSettings = {
-	licenseKey: "",
-	isPro: false,
-	licenseEmail: "",
-	purchaseUrl: "https://buymeacoffee.com/vaultspotlight/e/560211",
-	kanbanGroupBy: "status",
-	kanbanDoneValue: "done",
-	kanbanCardFields: ["due", "priority"],
-	kanbanQuickAddFolder: "",
-	kanbanExtraColumns: {},
-	kanbanColumnOrder: {},
-	kanbanColorColumns: true,
-	kanbanSortBy: {},
-	kanbanHideDone: {},
-	kanbanWipLimits: {},
-	kanbanBlockOverWip: false,
-	kanbanRankProp: "rank",
-	kanbanSwimlaneBy: "",
-	kanbanSwimlaneLayout: "lanes",
-	kanbanCardImageProp: "",
-	kanbanCollapsedColumns: {},
-	kanbanCardClickAction: "tab",
-	kanbanColumnSets: [],
-	kanbanCardTemplates: [],
-	kanbanCardProgressProp: "",
-	kanbanCardProgressMax: 100,
-	kanbanCardAvatarProp: "",
-	kanbanDependsProp: "",
-	kanbanSubtasksProp: "",
-	kanbanCompletedProp: "",
-	feedDateProp: "file.mtime",
-	feedGranularity: "day",
-	calendarDateProp: "due",
-	calendarViewMode: "month",
-	calendarColorProp: "",
-	calendarQuickAddFolder: "",
-	ganttStartProp: "start",
-	ganttEndProp: "end",
-	ganttProgressProp: "progress",
-	ganttMilestoneProp: "milestone",
-	hierarchyParentProp: "parent",
-	hierarchyOrderProp: "order",
-	hierarchyQuickAddFolder: "",
-	pivotRowProp: "status",
-	pivotColProp: "priority",
-	pivotAggregation: "count",
-	pivotValueExpr: "",
-	pivotSort: "label",
-	pivotHeat: false,
-	dashboardGroupBy: "status",
-	dashboardAggregation: "count",
-	dashboardValueExpr: "",
-	dashboardChartType: "bar",
-	dashboardSort: "value",
-	dashboardTopN: 12,
-	galleryImageProp: "cover",
-	activeBasePath: "",
-	inlineFields: false,
-	rowSource: "notes",
-	taskIncludeDone: false,
-	taskIncludeSubtasks: true,
-	linkTraversal: false,
-	flattenExpression: "",
-	flattenAs: "",
-	flattenKeepEmpty: false,
-	savedFilters: [],
-	activeFilterId: "",
-	rollups: [],
-	cardFormula: "",
-	automations: [],
-	kanbanColorOverrides: {},
-	colorRules: [],
-	dismissedHints: [],
-};
-
-export function genId(prefix: string): string {
-	const c = window.crypto;
-	if (c?.randomUUID) return `${prefix}-${c.randomUUID()}`;
-	return `${prefix}-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`;
-}
 
 export class BasesPowerPackSettingTab extends PluginSettingTab {
 	plugin: BasesPowerPackPlugin;
@@ -317,7 +29,32 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 		this.plugin = plugin;
 	}
 
+	/** Mark an expression field invalid in place (red outline + the parse error as its
+	 * tooltip) instead of a Notice: a Notice per keystroke while typing is noise. */
+	private markExpression(text: TextComponent, source: string): TextComponent {
+		const error = source.trim() ? expressionError(source) : null;
+		text.inputEl.toggleClass("bpp-expr-invalid", error !== null);
+		if (error !== null) text.inputEl.setAttr("title", `Can't read this expression: ${error}`);
+		else text.inputEl.removeAttribute("title");
+		return text;
+	}
+
+	hide(): void {
+		super.hide();
+		this.plugin.settingsTabOpen = false;
+		// Expression notices were held while typing; re-resolve (the cache holds the
+		// silent result) so a still-broken one is reported once, now editing is done.
+		// Only when one was actually held: a look at settings shouldn't rebuild every view.
+		if (this.plugin.takeHeldExpressionNotice()) {
+			this.plugin.invalidateResolved();
+			this.plugin.refreshViews();
+		}
+	}
+
 	display(): void {
+		// A late redraw (a save settling after the tab closed) must not mark a hidden tab
+		// open, or expression notices would stay silenced for the session.
+		this.plugin.settingsTabOpen = this.containerEl.isConnected;
 		const { containerEl } = this;
 		containerEl.empty();
 
@@ -330,7 +67,7 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 		startHere.createDiv({ cls: "bpp-start-here-title", text: "Getting started" });
 		const startSteps = startHere.createDiv({ cls: "bpp-start-here-steps" });
 		startSteps.createEl("div", {
-			text: "1. Open the Kanban board from the ribbon or the “Open Kanban view (Lite)” command.",
+			text: "1. Open the Kanban board from the ribbon or the “Open Kanban view” command.",
 		});
 		startSteps.createEl("div", {
 			text: "2. Group cards by a frontmatter property (default: status).",
@@ -343,6 +80,8 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 		});
 		const startBtn = startHere.createEl("button", { text: "Open Kanban board", cls: "mod-cta" });
 		startBtn.addEventListener("click", () => {
+			// The board opens in a tab behind the settings modal; close it so the click visibly does something.
+			(this.app as App & { setting?: { close(): void } }).setting?.close();
 			void this.plugin.activateView(VIEW_TYPE_KANBAN);
 		});
 
@@ -354,7 +93,7 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 			.setDesc("Enter your premium license key. Verified offline — no account or server required.")
 			.addText((text) =>
 				text
-					.setPlaceholder("payload.signature")
+					.setPlaceholder("Paste your license key")
 					.setValue(this.plugin.settings.licenseKey)
 					.onChange((value) => {
 						this.plugin.settings.licenseKey = value;
@@ -408,7 +147,7 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 		// field cluttering the License section.)
 
 		// ---- Kanban (lite) ---------------------------------------------------
-		new Setting(containerEl).setName("Kanban view (Lite)").setHeading();
+		new Setting(containerEl).setName("Kanban view").setHeading();
 
 		new Setting(containerEl)
 			.setName("Group by property")
@@ -448,7 +187,7 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 						.split(",")
 						.map((part) => part.trim())
 						.filter(Boolean);
-					void this.plugin.saveSettings();
+					void this.plugin.saveSettings({ invalidateResolved: false }).then(() => this.plugin.refreshViews());
 				})
 			);
 
@@ -716,7 +455,7 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 		// ---- Beyond Bases: the data Bases itself cannot see -------------------
 		viewSection(
 			"Beyond Bases — inline fields, tasks, links, FLATTEN",
-			"Reads Dataview-style `key:: value` fields from note bodies, turns `- [ ]` lines into rows, follows wikilinks to another note's properties, and expands list properties into one row per value. Premium.",
+			"Reads Dataview-style “key:: value” fields from note bodies, turns “- [ ]” lines into rows, follows wikilinks to another note's properties, and expands list properties into one row per value. Premium.",
 			(parent) => {
 				parent.createDiv({ cls: "bpp-premium-summary" }).setText(
 					"Bases only sees frontmatter and only counts whole files. These four switches are what a Dataview vault needs in order to move across. Reading note bodies costs one pass over the vault, so each is off until you ask for it."
@@ -725,7 +464,7 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 				premiumIn(
 					parent,
 					"Inline fields",
-					"Read `key:: value` written in note BODIES and expose them to every view, filter, and formula exactly like frontmatter. Frontmatter wins when both define the same key.",
+					"Read “key:: value” written in note bodies and expose them to every view, filter, and formula exactly like frontmatter. Frontmatter wins when both define the same key.",
 					(setting) => {
 						setting.addToggle((toggle) =>
 							toggle.setValue(this.plugin.settings.inlineFields).onChange((value) => {
@@ -740,7 +479,7 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 				premiumIn(
 					parent,
 					"Row source",
-					"Build rows from whole notes (the Bases model) or from each `- [ ]` checkbox line. Task rows inherit their note's properties, and dragging one writes back to the line itself.",
+					"Build rows from whole notes (the Bases model) or from each “- [ ]” checkbox line. Task rows inherit their note's properties, and dragging one writes back to the line itself.",
 					(setting) => {
 						setting.addDropdown((dd) => {
 							dd.addOption("notes", "Notes");
@@ -761,7 +500,7 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 				);
 
 				if (this.plugin.settings.rowSource === "tasks") {
-					premiumIn(parent, "Include completed tasks", "Show `[x]` tasks as rows.", (setting) => {
+					premiumIn(parent, "Include completed tasks", "Show “[x]” tasks as rows.", (setting) => {
 						setting.addToggle((toggle) =>
 							toggle.setValue(this.plugin.settings.taskIncludeDone).onChange((value) => {
 								this.plugin.settings.taskIncludeDone = value;
@@ -783,7 +522,7 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 				premiumIn(
 					parent,
 					"Link traversal",
-					"Let `project.status` read a property off the note `project` links to, and expose `file.inlinks` / `file.outlinks` / `file.inlinkCount` / `file.outlinkCount`.",
+					"Let “project.status” read a property off the note “project” links to, and expose “file.inlinks” / “file.outlinks” / “file.inlinkCount” / “file.outlinkCount”.",
 					(setting) => {
 						setting.addToggle((toggle) =>
 							toggle.setValue(this.plugin.settings.linkTraversal).onChange((value) => {
@@ -800,10 +539,11 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 					"Expand a list property into one row per value, so a note with three assignees becomes three cards. Leave blank to keep one row per note.",
 					(setting) => {
 						setting.addText((text) =>
-							this.keySuggest(text)
+							this.markExpression(this.keySuggest(text), this.plugin.settings.flattenExpression)
 								.setPlaceholder("assignees")
 								.setValue(this.plugin.settings.flattenExpression)
 								.onChange((value) => {
+									this.markExpression(text, value);
 									this.plugin.settings.flattenExpression = value.trim();
 									void this.plugin.saveSettings().then(() => this.plugin.refreshViews());
 								})
@@ -1077,10 +817,11 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 					'Expression aggregated in each cell for non-count aggregations, e.g. hours or done / total. Ignored for count.',
 					(setting) => {
 						setting.addText((text) =>
-							this.keySuggest(text)
+							this.markExpression(this.keySuggest(text), this.plugin.settings.pivotValueExpr)
 								.setPlaceholder("hours")
 								.setValue(this.plugin.settings.pivotValueExpr)
 								.onChange((value) => {
+									this.markExpression(text, value);
 									this.plugin.settings.pivotValueExpr = value.trim();
 									void this.plugin.saveSettings().then(() => this.plugin.refreshViews());
 								})
@@ -1131,10 +872,11 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 					"Expression aggregated per category for non-count aggregations, e.g. hours. Ignored for count.",
 					(setting) => {
 						setting.addText((text) =>
-							this.keySuggest(text)
+							this.markExpression(this.keySuggest(text), this.plugin.settings.dashboardValueExpr)
 								.setPlaceholder("hours")
 								.setValue(this.plugin.settings.dashboardValueExpr)
 								.onChange((value) => {
+									this.markExpression(text, value);
 									this.plugin.settings.dashboardValueExpr = value.trim();
 									void this.plugin.saveSettings().then(() => this.plugin.refreshViews());
 								})
@@ -1196,11 +938,12 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 			"An expression shown under each kanban card, e.g. round(done / total * 100, 0) + \"%\".",
 			(setting) => {
 				setting.addText((text) =>
-					text
+					this.markExpression(text, this.plugin.settings.cardFormula)
 						.setPlaceholder('round(done / total * 100, 0) + "%"')
 						.setValue(this.plugin.settings.cardFormula)
 						.onChange((value) => {
-							this.plugin.settings.cardFormula = value;
+							this.markExpression(text, value);
+						this.plugin.settings.cardFormula = value;
 							void this.plugin.saveSettings().then(() => this.plugin.refreshViews());
 						})
 				);
@@ -1483,10 +1226,11 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 					})
 			);
 			row.addText((t) =>
-				t
+				this.markExpression(t, rule.expression)
 					.setPlaceholder('expression, e.g. priority == "high"')
 					.setValue(rule.expression)
 					.onChange((v) => {
+						this.markExpression(t, v);
 						rule.expression = v;
 						void this.plugin.saveSettings().then(() => this.plugin.refreshViews());
 					})
@@ -1672,7 +1416,7 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 	private renderRollups(containerEl: HTMLElement): void {
 		new Setting(containerEl)
 			.setName("Roll-ups")
-			.setDesc("Aggregate an expression across the rows in each view (shown as a summary bar).")
+			.setDesc("Aggregate an expression across the notes shown in the Kanban, Calendar, Gantt and Outline views (a summary bar above each).")
 			.setHeading();
 
 		for (const rollup of this.plugin.settings.rollups) {
@@ -1687,10 +1431,11 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 					})
 			);
 			row.addText((t) =>
-				t
+				this.markExpression(t, rollup.expression)
 					.setPlaceholder("expression, e.g. hours")
 					.setValue(rollup.expression)
 					.onChange((v) => {
+						this.markExpression(t, v);
 						rollup.expression = v;
 						void this.plugin.saveSettings().then(() => this.plugin.refreshViews());
 					})
@@ -1751,10 +1496,11 @@ export class BasesPowerPackSettingTab extends PluginSettingTab {
 					})
 			);
 			row.addText((t) =>
-				t
+				this.markExpression(t, filter.expression)
 					.setPlaceholder('expression, e.g. status != "done"')
 					.setValue(filter.expression)
 					.onChange((v) => {
+						this.markExpression(t, v);
 						filter.expression = v;
 						void this.plugin.saveSettings().then(() => this.plugin.refreshViews());
 					})

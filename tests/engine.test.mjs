@@ -252,6 +252,14 @@ assert.equal(r.scope.get("file.folder"), "Projects", "file.* prop");
 assert.doesNotThrow(() => r.scope.get("cycle"), "self-referential formula must not overflow the stack");
 
 // ---- filter ----------------------------------------------------------------
+assert.equal(filter.filterNodeError({ and: ["a == 1", { or: ["b"] }] }), null, "well-formed filter tree is accepted");
+assert.equal(filter.filterNodeError(["a", "b"]), null, "a bare list is an implicit and");
+assert.match(filter.filterNodeError({ adn: ["a"] }), /adn/, "a misspelled operator is an error, not match-all");
+assert.match(filter.filterNodeError({ and: "a" }), /list/, "and must hold a list");
+assert.ok(filter.filterNodeError({ and: [42] }), "a number is not a condition");
+assert.equal(filter.filterNodeError({ and: null }), null, "an empty and: is no constraint");
+assert.equal(filter.evaluateFilter({ not: null }, { get: () => undefined }), true, "an empty not: is no constraint, not exclude-all");
+assert.equal(filter.filterNodeError({}), null, "filters: {} is no constraint, not an error");
 assert.equal(filter.evaluateFilter('status == "active"', r.scope), true, "string filter");
 assert.equal(filter.evaluateFilter(null, r.scope), true, "empty filter passes");
 assert.equal(
@@ -453,6 +461,26 @@ assert.ok(
 	"every placed bar starts within the axis"
 );
 
+// Unlisted columns follow workflow order, not vault order; an explicit order still wins.
+{
+	const mk = (name, status) => ({ id: name, name, scope: { get: (k) => (k === "status" ? status : undefined) } });
+	const rows = [mk("a", "Done"), mk("b", "unpaid"), mk("c", "Review"), mk("d", "In progress"), mk("e", "Backlog"), mk("f", "Todo")];
+	assert.deepEqual(
+		kanban.buildKanbanColumns(rows, { groupBy: "status" }).map((c) => c.name),
+		["Backlog", "Todo", "In progress", "Review", "unpaid", "Done"],
+		"fresh board columns run in workflow order with Done last"
+	);
+	assert.deepEqual(
+		kanban.buildKanbanColumns(rows, { groupBy: "status", columnOrder: ["Done", "Todo"] }).map((c) => c.name).slice(0, 2),
+		["Done", "Todo"],
+		"a saved column order still comes first"
+	);
+}
+
+assert.equal(kanban.columnHue("Done"), 140, "Done is green");
+assert.notEqual(kanban.columnHue("In progress"), kanban.columnHue("Done"), "In progress and Done get different hues");
+assert.equal(kanban.columnHue("done"), kanban.columnHue("Done"), "stage hues ignore case");
+
 // ---- gantt interaction (move / resize / px) --------------------------------
 assert.deepEqual(
 	gantt.moveBarDates("2026-01-10", "2026-01-12", 3),
@@ -653,8 +681,8 @@ const boardWithExtra = kanban.buildKanbanColumns(kanbanRows, {
 });
 assert.deepEqual(
 	boardWithExtra.map((col) => [col.name, col.rows.length]),
-	[["active", 2], ["done", 1], ["blocked", 0]],
-	"buildKanbanColumns appends empty user-added columns and skips ones that already exist"
+	[["active", 2], ["blocked", 0], ["done", 1]],
+	"buildKanbanColumns adds empty user-added columns (in workflow order) and skips ones that already exist"
 );
 assert.deepEqual(
 	kanban.buildKanbanColumns(kanbanRows, { groupBy: "status", search: "gamma", extraColumns: ["blocked"] })

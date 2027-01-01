@@ -95,6 +95,22 @@ export class KanbanBasesView extends BasesView implements BoardHost {
 		};
 	}
 
+	emptyBoardMessage(): { title: string; body: string } {
+		if (this.entries().length === 0) {
+			return { title: "No notes", body: "This base's filters match no notes, so there is nothing to put on the board." };
+		}
+		if (!this.groupByPid()) {
+			return {
+				title: "Choose a group-by",
+				body: "Columns come from this view's Group by. Set it to a note property, such as status, in the view's sort and group menu.",
+			};
+		}
+		return {
+			title: "No values to group by",
+			body: "None of these notes has a value for this view's Group by property, so there are no columns yet.",
+		};
+	}
+
 	captureInput(): BoardInput {
 		return this.buildInput();
 	}

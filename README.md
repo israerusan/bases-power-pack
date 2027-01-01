@@ -96,13 +96,13 @@ Bases reads **frontmatter** and counts **whole files**. That is the wall every
 Dataview vault hits when it tries to move: years of `due:: 2026-01-01` live in note
 *bodies*, and most people's real unit of work is a `- [ ]` line, not a note.
 
-Power Pack is a standalone plugin, not a registered Bases view, so it can read the
-vault directly. Four switches close the gap — each off until you turn it on, because
-each costs one pass over your notes:
+Power Pack's own views read the vault directly, not just what Bases hands them.
+Four switches close the gap — each off until you turn it on, because each costs
+one pass over your notes:
 
 | Switch | What it unlocks |
 | --- | --- |
-| **Inline fields** | `key:: value` written anywhere in a note body becomes a real property — queryable by every view, filter, formula, roll-up, and colour rule. Frontmatter wins when both define the same key. |
+| **Inline fields** | `key:: value` written anywhere in a note body becomes a real property — queryable by every view, filter, formula, roll-up, and color rule. Frontmatter wins when both define the same key. |
 | **Row source → Tasks** | Every `- [ ]` checkbox becomes its own row, with its own due date, priority, and assignee. Tasks inherit their note's properties, so you can group every task in the vault by its project. **Dragging a task card writes back to the checkbox line**, not the note's frontmatter — including the Tasks-plugin emoji shorthand (📅 🛫 ⏳ ✅ ⏫), updated in place. |
 | **Link traversal** | `project.status` reads the property off the note `project` links to. Adds `file.inlinks`, `file.outlinks`, `file.inlinkCount`, `file.outlinkCount`. |
 | **Flatten property** | One row per value of a list property — a note with three assignees becomes three cards. Makes per-person boards and tag matrices possible at all. |
@@ -134,7 +134,7 @@ absent.
 
 ## 2-minute quick start
 
-1. Run **Open Kanban view (Lite)** from the command palette or click the ribbon icon.
+1. Run **Open Kanban view** from the command palette or click the ribbon icon.
 2. Add a property like `status: To Do` to a few notes.
 3. Drag a card to another column and watch the note update.
 4. Click **⋯** on a card to edit, rename, move, or delete.
@@ -145,7 +145,7 @@ absent.
 
 Available from the command palette:
 
-- **Open Kanban view (Lite)**
+- **Open Kanban view**
 - **New Kanban board** — scaffolds a `Tasks` folder with three sample notes and opens the board grouped by `status`
 - **Open Calendar view (Premium)**
 - **Open Gantt view (Premium)**

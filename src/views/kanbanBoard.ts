@@ -1,4 +1,5 @@
 import { Menu, Notice, normalizePath, type HoverParent, type HoverPopover } from "obsidian";
+import { isMouseAnchor } from "./rowActions";
 import type BasesPowerPackPlugin from "../main";
 import { writableFieldKey, type Row } from "../model/row";
 import { isTaskRow, notePathOf } from "../model/rowId";
@@ -13,6 +14,7 @@ import {
 	renameColumnSettings,
 	undoColumnRename,
 	reorderColumns,
+	workflowStage,
 	type KanbanColumn,
 	type KanbanSort,
 } from "../query/kanban";
@@ -119,6 +121,10 @@ export interface BoardHost {
 	readonly capabilities: BoardCapabilities;
 	/** Premium Move Rules that fire when a card enters `columnValue` (standalone only). */
 	runMoveAutomations?(groupBy: string, columnValue: string, frontmatter: Record<string, unknown>): PropertyWrite[];
+	/** The host's own empty-board message, when the generic one ("add a property / a
+	 * column", Power Pack settings) doesn't apply — e.g. a Bases view, whose group-by is
+	 * set in the base, not in Power Pack. */
+	emptyBoardMessage?(): { title: string; body: string; actions?: Array<{ label: string; onClick: () => void }> } | null;
 }
 
 /** The sort modes offered in the board controls; the getter validates a stored value
@@ -354,6 +360,14 @@ export class KanbanBoard implements HoverParent {
 		this.touch = this.makeTouchController(board, groupBy, swimProp);
 		const rowById = new Map(input.rows.map((row) => [row.id, row]));
 
+		// No rows at all (the base can't be used, or matches nothing): say so first — before
+		// hide-done / search copy, and even when user-added columns would draw empty lanes.
+		const noRows = input.rows.length === 0 ? this.host.emptyBoardMessage?.() : null;
+		if (noRows) {
+			rowActions.renderEmptyState(board, noRows);
+			return;
+		}
+
 		if (columns.length === 0) {
 			if (input.searchQuery || this.hideDoneColumn) {
 				const actions: Array<{ label: string; onClick: () => void }> = [];
@@ -371,6 +385,10 @@ export class KanbanBoard implements HoverParent {
 				// A "hide done"-only empty board (no search) can still be built on — keep
 				// the add-column tile so adding a column doesn't require un-hiding Done first.
 				if (!input.searchQuery) this.renderAddColumnTile(board, groupBy);
+			} else if (this.host.emptyBoardMessage?.()) {
+				rowActions.renderEmptyState(board, this.host.emptyBoardMessage()!);
+				// Still offered when the group-by is writable (no-op on a read-only board).
+				this.renderAddColumnTile(board, groupBy);
 			} else {
 				rowActions.renderEmptyState(board, {
 					title: "Start here",
@@ -464,7 +482,7 @@ export class KanbanBoard implements HoverParent {
 			});
 
 			const colLabel = colHead.createDiv({ cls: "bpp-kanban-column-label" });
-			const nameSpan = colLabel.createSpan({ cls: "bpp-kanban-column-name", text: column.name });
+			const nameSpan = colLabel.createSpan({ cls: "bpp-kanban-column-name", text: column.name, attr: { title: column.name } });
 			// Inline rename: double-click the column name (conflict-free — the header has
 			// no single-click action). Routes through applyColumnRename, which confirms a
 			// large rewrite and carries color/order/WIP identity across the rename.
@@ -1051,7 +1069,7 @@ export class KanbanBoard implements HoverParent {
 		columnName = "",
 		laneKey: string | null = null
 	): void {
-		if (anchor instanceof MouseEvent) anchor.preventDefault();
+		if (isMouseAnchor(anchor)) anchor.preventDefault();
 		const menu = new Menu();
 		const after = (): void => this.host.requestRender();
 
@@ -1140,7 +1158,7 @@ export class KanbanBoard implements HoverParent {
 		removable: boolean,
 		orderedNames: string[]
 	): void {
-		if (anchor instanceof MouseEvent) anchor.preventDefault();
+		if (isMouseAnchor(anchor)) anchor.preventDefault();
 		const menu = new Menu();
 		// The column-chrome actions (add/rename/WIP/collapse/reorder) need a writable group
 		// key; a read-only Bases board (file.*/formula.* group-by) still gets colors below.
@@ -1370,6 +1388,11 @@ export class KanbanBoard implements HoverParent {
 		const existing = map[groupBy] ?? [];
 		if (!existing.some((n) => n.toLocaleLowerCase() === name.toLocaleLowerCase())) {
 			map[groupBy] = [...existing, name];
+			// Pin it to the far right (where the add tile was), seeding the saved order from
+			// what's on screen: otherwise workflow ordering could slot it before Done.
+			const seeded = this.fullColumnOrder(groupBy, [...this.lastDisplayColumns.keys()]);
+			// Always last, even if a removed column of the same name left its old slot behind.
+			this.plugin.settings.kanbanColumnOrder[groupBy] = [...seeded.filter((n) => n !== name), name];
 			await this.plugin.saveSettings({ invalidateResolved: false });
 		}
 		this.host.requestRender();
@@ -1419,12 +1442,30 @@ export class KanbanBoard implements HoverParent {
 		this.host.requestRender();
 	}
 
+	/**
+	 * Every column in its current left-to-right place: the saved order, then on-screen
+	 * columns it doesn't list yet (in display order), then columns hidden by search or
+	 * hide-done. Saving only the visible names would erase the hidden ones' positions.
+	 */
+	private fullColumnOrder(groupBy: string, onScreen: string[]): string[] {
+		const saved = this.plugin.settings.kanbanColumnOrder[groupBy] ?? [];
+		const rest: string[] = [];
+		for (const name of [...onScreen, ...this.lastColumnRows.keys()]) if (!saved.includes(name) && !rest.includes(name)) rest.push(name);
+		// Unlisted columns sit in workflow order on the board (a stable sort, as in
+		// buildKanbanColumns), so a hidden To do slots back before In progress.
+		rest.sort((x, y) => workflowStage(x) - workflowStage(y));
+		return [...saved, ...rest];
+	}
+
 	async moveColumnBy(groupBy: string, orderedNames: string[], columnName: string, delta: number): Promise<void> {
 		const idx = orderedNames.indexOf(columnName);
 		const to = idx + delta;
 		if (idx === -1 || to < 0 || to >= orderedNames.length) return;
-		const next = [...orderedNames];
-		[next[idx], next[to]] = [next[to], next[idx]];
+		// Swap the two neighbours inside the FULL order, so hidden columns keep their place.
+		const next = this.fullColumnOrder(groupBy, orderedNames);
+		const a = next.indexOf(columnName);
+		const b = next.indexOf(orderedNames[to]);
+		[next[a], next[b]] = [next[b], next[a]];
 		this.plugin.settings.kanbanColumnOrder[groupBy] = next;
 		await this.plugin.saveSettings({ invalidateResolved: false });
 		this.host.requestRender();
@@ -1464,7 +1505,9 @@ export class KanbanBoard implements HoverParent {
 		moved: string,
 		target: string
 	): Promise<void> {
-		const next = reorderColumns(orderedNames, moved, target);
+		// Reorder within the FULL saved order: while searching or hiding Done, orderedNames
+		// lacks the hidden columns, and saving it would erase their positions.
+		const next = reorderColumns(this.fullColumnOrder(groupBy, orderedNames), moved, target);
 		this.plugin.settings.kanbanColumnOrder[groupBy] = next;
 		await this.plugin.saveSettings({ invalidateResolved: false });
 		this.host.requestRender();
@@ -2030,7 +2073,7 @@ export class KanbanBoard implements HoverParent {
 			// header menu (Move column left/right) instead.
 			head.addEventListener("contextmenu", (evt) => this.openColumnMenu(evt, name, groupBy, false, columnNames));
 			const label = head.createDiv({ cls: "bpp-kanban-column-label" });
-			const nameSpan = label.createSpan({ cls: "bpp-kanban-column-name", text: name });
+			const nameSpan = label.createSpan({ cls: "bpp-kanban-column-name", text: name, attr: { title: name } });
 			if (this.canColumnChrome) {
 				nameSpan.addEventListener("dblclick", (evt) => {
 					evt.stopPropagation();

@@ -522,6 +522,68 @@ const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 }
 
 fs.rmSync(outfile, { force: true });
+// ---- R5: Gantt window, padding and inverted ranges ---------------------------
+{
+	const day = gantt.toDayNumber;
+	const input = [
+		{ id: "old", name: "old", start: "2020-01-01", end: "2020-01-05" },
+		{ id: "now", name: "now", start: "2026-12-20", end: "2027-01-10" },
+	];
+	const unanchored = gantt.buildGantt(input, 1, 730);
+	assert.equal(unanchored.bars.map((b) => b.id).join(), "old", "R5: without an anchor the window starts at the earliest bar");
+	const anchored = gantt.buildGantt(input, 1, 730, { anchorDay: day("2026-12-31") });
+	assert.equal(anchored.bars.map((b) => b.id).join(), "now", "R5: anchored on today, the current item is on the axis");
+	assert.equal(anchored.offAxis, 1, "R5: the years-old item is counted as outside the range");
+	assert.ok(anchored.days.includes("2026-12-31"), "R5: today is on the axis");
+
+	const straddle = gantt.buildGantt(
+		[
+			{ id: "long", name: "long", start: "2026-01-01", end: "2026-12-31" },
+			{ id: "late", name: "late", start: "2028-06-01", end: "2028-06-02" },
+		],
+		1,
+		100,
+		{ anchorDay: day("2026-12-15") }
+	);
+	const long = straddle.bars.find((b) => b.id === "long");
+	assert.ok(long && long.clippedStart && long.startIndex === 0, "R5: a bar starting before the window is clipped, not dropped");
+	assert.equal(long.startDate, "2026-01-01", "R5: a clipped bar keeps its real start date");
+
+	const padded = gantt.buildGantt([{ id: "a", name: "a", start: "2026-12-01", end: "2026-12-03" }], 1, 730, { minDays: 60 });
+	assert.equal(padded.days.length, 60, "R5: a short plan is padded to fill the pane");
+	assert.equal(padded.bars[0].span, 3, "R5: padding doesn't stretch the bar");
+
+	const inv = gantt.buildGantt([{ id: "x", name: "x", start: "2026-05-10", end: "2026-05-01" }]);
+	assert.equal(inv.bars[0].inverted, true, "R5: an end before the start is flagged");
+	assert.equal(gantt.resizeBarEnd("2026-05-10", "2026-05-01", 2), "2026-05-12", "R5: resizing an inverted bar grows from the drawn edge");
+	assert.equal(gantt.resizeBarEnd("2026-05-10", "2026-05-14", 2), "2026-05-16", "R5: a normal resize is unchanged");
+}
+
+// ---- R6: Gantt gap window, right clipping, malformed filters -----------------
+{
+	const day = gantt.toDayNumber;
+	const gap = gantt.buildGantt(
+		[
+			{ id: "past", name: "past", start: "2020-01-01", end: "2020-01-05" },
+			{ id: "future", name: "future", start: "2033-01-01", end: "2033-01-05" },
+		],
+		1,
+		730,
+		{ anchorDay: day("2026-12-31") }
+	);
+	assert.equal(gap.bars.length, 1, "R6: a window in an empty gap moves to the nearest item");
+	const right = gantt.buildGantt(
+		[
+			{ id: "a", name: "a", start: "2026-01-01", end: "2026-01-02" },
+			{ id: "long", name: "long", start: "2026-01-10", end: "2030-01-01" },
+		],
+		1,
+		100
+	);
+	assert.equal(right.bars.find((b) => b.id === "long").clippedEnd, true, "R6: a bar past the window end is marked clipped");
+	assert.equal(right.bars.find((b) => b.id === "a").clippedEnd, undefined, "R6: a bar inside the window is not");
+}
+
 console.log("query hardening tests passed");
 
 // Codex #3 on task rows: a task line whose own list became a scalar refuses a
